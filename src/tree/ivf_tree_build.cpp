@@ -595,15 +595,42 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
     const auto t_kmeans = std::chrono::steady_clock::now();
     auto m_kmeans = ctx.metrics.start("kmeans");
     std::vector<std::vector<float>> root_centroids_pca(k_root);
-    for (uint32_t c = 0; c < k_root; ++c) {
-        const uint32_t src = (c * train_n) / k_root;
-        root_centroids_pca[c].assign(
-            &sample_pca[src * pca_dims], &sample_pca[(src + 1) * pca_dims]);
+    const bool geo_init = !cfg.initial_centroids.empty();
+    if (geo_init) {
+        if (cfg.initial_centroids.size() !=
+            static_cast<size_t>(k_root) * dim) {
+            throw Error(ErrorCode::InvalidParam,
+                "build_streaming_pca: initial_centroids size mismatch: "
+                "expected k_root(" + std::to_string(k_root) + ") x dim(" +
+                std::to_string(dim) + ")");
+        }
+        for (uint32_t c = 0; c < k_root; ++c) {
+            root_centroids_pca[c].resize(pca_dims);
+            const float* v = &cfg.initial_centroids
+                [static_cast<size_t>(c) * dim];
+            for (uint32_t k = 0; k < pca_dims; ++k) {
+                double acc = 0.0;
+                for (uint32_t d = 0; d < dim; ++d)
+                    acc += rotation[k * dim + d] * v[d];
+                root_centroids_pca[c][k] =
+                    static_cast<float>(acc - mean_proj[k]);
+            }
+        }
+        spdlog::info("[sextant] build_streaming_pca: injected {} initial "
+                     "centroids (projected through PCA)", k_root);
+    } else {
+        for (uint32_t c = 0; c < k_root; ++c) {
+            const uint32_t src = (c * train_n) / k_root;
+            root_centroids_pca[c].assign(
+                &sample_pca[src * pca_dims], &sample_pca[(src + 1) * pca_dims]);
+        }
     }
 
     std::vector<uint32_t> prev_assign(train_n, UINT32_MAX);
     std::vector<uint32_t> best(train_n);
-    for (uint32_t iter = 0; iter < 10; ++iter) {
+    const uint32_t sample_iters =
+        (geo_init && cfg.max_lloyd_passes == 0) ? 0u : 10u;
+    for (uint32_t iter = 0; iter < sample_iters; ++iter) {
         std::vector<std::vector<uint32_t>> assigns(k_root);
         uint32_t n_changed = 0;
         parallel_sample_assign(sample_pca.data(), train_n, pca_dims,

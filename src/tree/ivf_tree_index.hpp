@@ -122,6 +122,11 @@ public:
                                       // (0 = DISABLE PCA routing: full-dim
                                       //  fp16 centroid routing)
         uint32_t max_lloyd_passes = 10;  // max streaming Lloyd refinement passes
+        /// Geo/H3 warm-start: k_root×dim centroids in ORIGINAL vector space
+        /// (f32). Non-empty replaces the sample-stride k-means init (projected
+        /// through the trained PCA basis). With max_lloyd_passes == 0 the
+        /// in-sample k-means iterations are skipped too (pure geographic arm).
+        std::vector<float> initial_centroids;
         uint32_t k_root_max_depth2 = 2048;  // k_root above this forces depth-3
         float closure_multiplier = 0.15f;  // closure epsilon = multiplier × mean_gap
         Schema filter_schema;        // empty = no filter columns (today's behavior)
