@@ -1827,4 +1827,180 @@ TEST(TreeFilterColumns, PayloadOffsetsValidatedAtBuild) {
     std::filesystem::remove(tree_path);
 }
 
+// ===========================================================================
+// Regression (engine issue: filtered search leaks closure-replicated
+// duplicate row_ids, 2026-10-01). Filtered results — heap path (10%
+// selectivity) and brute-force fallback path (1% selectivity string Eq) —
+// must contain UNIQUE row_ids, be ordered by the engine total order
+// (dist asc, row_id DESC on ties), and return exactly k unique rows when
+// >= k rows match (closure replicas never evict real hits). Also: batch
+// with per_query_predicates matches per-query solo search exactly, where
+// the brute-force fallback query MUST see its own predicates.
+// ===========================================================================
+TEST(TreeFilterColumns, FilteredResultsUniqueSortedAndComplete) {
+    const uint64_t n = 5000;
+    const uint32_t dim = 32;
+    const uint32_t n_clusters = 50;
+    const auto base_path = write_test_fbin(
+        "tree_filter_dedup.fbin", n, dim, n_clusters, 42);
+    const auto tree_path = (std::filesystem::temp_directory_path() /
+                            "tree_filter_dedup.tree").string();
+    std::filesystem::remove(tree_path);
+
+    Schema schema;
+    schema.columns.push_back({"year", ColumnType::Int32});
+    schema.columns.push_back({"category", ColumnType::String});
+
+    // category: 100 distinct values (1% selectivity each → brute-force
+    // fallback). year: 10 distinct values (10% → heap path).
+    std::vector<ColumnData> cols(2);
+    cols[0].type = ColumnType::Int32;
+    cols[0].fixed_data.resize(n * 4);
+    for (uint64_t i = 0; i < n; ++i) {
+        const int32_t year = 2000 + static_cast<int32_t>(i % 10);
+        std::memcpy(&cols[0].fixed_data[i * 4], &year, 4);
+    }
+    cols[1].type = ColumnType::String;
+    for (uint64_t i = 0; i < n; ++i) {
+        const std::string val = "cat_" + std::to_string(i % 100);
+        cols[1].str_offsets.push_back(
+            static_cast<uint32_t>(cols[1].str_data.size()));
+        cols[1].str_lengths.push_back(
+            static_cast<uint16_t>(val.size()));
+        cols[1].str_data.insert(cols[1].str_data.end(),
+                                val.data(), val.data() + val.size());
+    }
+
+    IVFTreeIndex::BuildConfig cfg;
+    cfg.params.metric = MetricKind::L2Sq;
+    cfg.params.quantizer_type = "pq";
+    cfg.params.pq4_m = 8;
+    cfg.params.scan_pq_bits = 4;
+    cfg.params.partition_balance_factor = 4.0f;
+    cfg.k_root = 16;
+    cfg.leaf_capacity = 500;
+    cfg.pca_dims = 16;
+    cfg.max_lloyd_passes = 2;
+    cfg.num_threads = 4;
+    cfg.filter_schema = schema;
+    cfg.filter_column_data = std::move(cols);
+
+    ([&]{ FbinSource s(base_path);
+          return IVFTreeIndex::build_streaming_pca(s, tree_path, cfg); })();
+    auto idx = IVFTreeIndex::open(tree_path);
+
+    // Queries at cluster centers (seed must match write_test_fbin).
+    std::mt19937 rng(42);
+    std::vector<std::vector<float>> centers(n_clusters);
+    for (auto& c : centers) {
+        c.resize(dim);
+        for (float& v : c)
+            v = std::uniform_real_distribution<float>(-10, 10)(rng);
+    }
+
+    const uint32_t k = 10;
+    Predicate cat_pred;
+    cat_pred.column = "category";
+    cat_pred.op = PredicateOp::Eq;
+    cat_pred.str_value = "cat_3";
+    Predicate year_pred;
+    year_pred.column = "year";
+    year_pred.op = PredicateOp::Eq;
+    year_pred.value = 2003.0;
+
+    auto check_results = [&](const std::vector<Candidate>& results,
+                             const char* what) {
+        ASSERT_FALSE(results.empty()) << what << ": no results";
+        // Contract: at most k results, all unique.
+        ASSERT_LE(results.size(), static_cast<size_t>(k)) << what;
+        std::vector<int64_t> ids;
+        ids.reserve(results.size());
+        for (const auto& r : results) ids.push_back(r.row_id);
+        std::sort(ids.begin(), ids.end());
+        const auto last = std::unique(ids.begin(), ids.end());
+        ASSERT_EQ(last, ids.end())
+            << what << ": duplicate row_ids in filtered results";
+        // Contract: ascending by the engine total order
+        // (dist asc, row_id DESC on exact ties).
+        for (size_t i = 1; i < results.size(); ++i) {
+            const auto& a = results[i - 1];
+            const auto& b = results[i];
+            const bool ok = a.dist < b.dist ||
+                (a.dist == b.dist && a.row_id > b.row_id);
+            EXPECT_TRUE(ok) << what << ": results not in (dist, row_id "
+                               "DESC) order at position " << i;
+        }
+    };
+
+    SearchConfig fcfg;
+    fcfg.k = k;
+    fcfg.n_probe = 16;
+    fcfg.n_probe_ln = 8;
+
+    for (uint32_t trial = 0; trial < 8; ++trial) {
+        const float* q = centers[trial % n_clusters].data();
+        // Brute-force fallback path (1% selectivity): cat_3 has 50
+        // matches >= k=10 → exactly k UNIQUE rows must come back.
+        {
+            auto c = fcfg;
+            c.predicates = {cat_pred};
+            const auto results = idx->search(q, k, c);
+            check_results(results, "brute-force path");
+            EXPECT_EQ(results.size(), static_cast<size_t>(k))
+                << "brute-force path: replicas or pruning cost real hits";
+            for (const auto& r : results)
+                ASSERT_EQ(r.row_id % 100, 3)
+                    << "brute-force path: predicate violated";
+        }
+        // Heap path (10% selectivity): year==2003 has 500 matches.
+        {
+            auto c = fcfg;
+            c.predicates = {year_pred};
+            const auto results = idx->search(q, k, c);
+            check_results(results, "heap path");
+            for (const auto& r : results)
+                ASSERT_EQ(r.row_id % 10, 3)
+                    << "heap path: predicate violated";
+        }
+    }
+
+    // Batch with per_query_predicates: [low-selectivity fallback, heap
+    // path, no predicates] must match per-query solo search exactly.
+    // Before the fix, the fallback query ignored its per-query predicate
+    // (base config carried none) and returned unfiltered results.
+    {
+        const uint32_t nq = 3;
+        std::vector<float> queries(nq * dim);
+        for (uint32_t t = 0; t < nq; ++t)
+            for (uint32_t d = 0; d < dim; ++d)
+                queries[t * dim + d] = centers[t % n_clusters][d];
+        std::vector<std::vector<Predicate>> overrides(3);
+        overrides[0] = {cat_pred};    // brute-force fallback
+        overrides[1] = {year_pred};   // heap path
+        // overrides[2] stays empty — unfiltered
+        std::vector<std::vector<Candidate>> out;
+        idx->search_batch(queries.data(), nq, k, fcfg, out, &overrides);
+        ASSERT_EQ(out.size(), nq);
+        for (uint32_t t = 0; t < nq; ++t) {
+            auto qcfg = fcfg;
+            qcfg.predicates = overrides[t];
+            const auto solo = idx->search(
+                queries.data() + static_cast<size_t>(t) * dim, k, qcfg);
+            ASSERT_EQ(solo.size(), out[t].size())
+                << "batch/solo size mismatch on query " << t;
+            for (size_t i = 0; i < solo.size(); ++i) {
+                EXPECT_EQ(solo[i].row_id, out[t][i].row_id)
+                    << "batch/solo row_id mismatch on query " << t
+                    << " position " << i;
+                EXPECT_EQ(solo[i].dist, out[t][i].dist)
+                    << "batch/solo dist mismatch on query " << t
+                    << " position " << i;
+            }
+        }
+    }
+
+    std::filesystem::remove(base_path);
+    std::filesystem::remove(tree_path);
+}
+
 }  // namespace sextant::tree

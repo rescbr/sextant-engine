@@ -82,7 +82,9 @@ BeFS insight: the filesystem IS a database; attributes are first-class.
 For vector search: "find NN of Q where tag='science' AND year>=2020."
 
 **Mechanism:** Each leaf stores a **filter summary** in its header:
-- For numeric attributes: min/max range of the subtree (8 bytes each).
+- For numeric attributes: min/max range of the subtree (8 bytes each)
+  PLUS a fixed-size bloom filter over the column's values (see
+  "Summary freshness" below — range alone cannot encode Eq rarity).
 - For categorical attributes: fixed-size bloom filter (e.g., 256 bits = 32 bytes).
 
 During routing, after selecting candidate leaves by centroid distance:
@@ -91,15 +93,31 @@ During routing, after selecting candidate leaves by centroid distance:
 3. Internal nodes carry the union of children's summaries → prune at higher
    levels (skip an entire level-1 region if none of its leaves can match).
 
-**Filter summaries are cheap to maintain:**
+**Filter summaries are cheap to maintain — on EVERY summary-bearing copy,
+not just the leaf:**
 - Min/max: O(1) compare-and-swap on leaf header (update on insert/split).
 - Bloom filter: O(1) set-bit on insert. Fixed-size (known FPR). No resize.
+- **Ancestors:** insert must also merge the delta summary into every
+  child entry on the root→leaf path (fixed-size slot, monotone OR-merge →
+  in-place rewrite). Omitting this leaves ancestors stale-NARROW, and
+  pruning on them silently drops inserted rows — the exact defect
+  documented in `docs/filter-summary-freshness-design.md`.
 - On split: partition the bloom filter by re-inserting only the splitting
   leaf's members into the two children's filters.
 
-**On-disk reservation:** Leaf headers reserve 256 bytes for filter summaries
-from day one (Phase 1), even if unused. This avoids a format migration when
-filtered search is added (Phase 5+).
+**Selectivity estimation must use membership, not range:** Eq rarity is
+0-D information; a min/max range cannot express it. The estimator counts
+root children whose BLOOM contains the value (FP-corrected for fanout),
+falling back to range overlap only for bloom-less columns. Estimating
+from ranges alone conflates "value in range" with "value common", which
+historically only stayed correct because stale ancestors pushed rare
+values into the exhaustive fallback.
+
+**On-disk reservation:** Leaf headers reserve bytes for filter summaries
+from day one, even if unused. The summary layout itself (numeric
+min/max + numeric/string/set blooms) is versioned by the manifest
+`format_version`; the numeric-bloom section is the freshness design's
+format bump — see `docs/filter-summary-freshness-design.md`.
 
 **This makes us more DB-like — and that's fine.** The engine already owns
 the format, allocator, tree, and search. Adding predicate-aware pruning is
@@ -236,6 +254,10 @@ Both available. Bulk build uses bottom-up; dynamic inserts use top-down.
 - Route to leaf → append → split on overflow.
 - Allocate pages from free list (O(1)). `ftruncate` to extend when empty.
 - Multi-page updates journaled for crash safety (Phase 4).
+- **Summary widening:** each insert widens the target leaf's summary AND
+  every ancestor child-entry summary on the root→leaf path (OR-merge,
+  in-place). Without ancestor widening, routing prunes on stale-NARROW
+  summaries and silently drops the inserted rows.
 
 **Online shrink (deletes):**
 - Tombstone deleted vectors in leaf (marked invalid, space not reclaimed).

@@ -159,6 +159,14 @@ uint64_t sextant_index_live_count(void* index); ///< requires mutable open
 /// Single-query search. Writes up to `k` (row_id, dist) pairs, ascending
 /// distance. Returns the number of results written, or a negative error.
 /// Caller-allocated `out_row_ids` / `out_dists` (k entries each).
+///
+/// Result contract (all search entry points): every returned row_id is
+/// UNIQUE — closure-replicated leaf slots are collapsed to one result
+/// (min distance) — and the prefix is ordered by the engine total order
+/// (distance ascending, higher row_id first on exact ties). Under the
+/// adaptive-W shortlist contract the engine may produce more than k
+/// candidates internally, but at most min(shortlist, out_capacity) UNIQUE
+/// rows are written.
 int32_t sextant_search(void* index, const float* query,
                        const sextant_search_opts* opts,
                        uint64_t* out_row_ids, float* out_dists,

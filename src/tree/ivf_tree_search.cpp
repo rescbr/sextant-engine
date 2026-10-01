@@ -904,9 +904,17 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
         // suffices: W = max(300, k * 2 / selectivity) ensures enough survivors.
         // Summary pruning already skips non-matching leaves, so wider W costs
         // more heap operations (compute), not more I/O.
+        //
+        // Closure-replication slack: the W-cut happens BEFORE dedup by
+        // row_id, and a closure-replicated row occupies one heap slot per
+        // replica. Scale by (1 + slack) so the post-dedup unique count still
+        // covers k; the slack is a multiplier of k/selectivity (O(k), not
+        // O(N) — replicas-per-row is a bounded build-time constant).
         constexpr float kOverscan = 2.0f;
+        constexpr float kReplicaSlack = 0.25f;
         const uint32_t adaptive_w = selectivity > 0.001f
-            ? static_cast<uint32_t>(static_cast<float>(k) / selectivity * kOverscan)
+            ? static_cast<uint32_t>(static_cast<float>(k) / selectivity *
+                                    kOverscan * (1.0f + kReplicaSlack))
             : k * 200u;  // extreme low selectivity — brute-force triggers before this
         W = std::max(W, adaptive_w);
         W = std::max(W, k * 10u);  // floor
@@ -2076,13 +2084,16 @@ void IVFTreeIndex::search_batch(
                                         pruned.push_back(cand);
                                 }
                                 s.candidates = std::move(pruned);
-                                // Adaptive W: same policy as the Ok path.
+                                // Adaptive W: same policy as the Ok path
+                                // (overscan + closure-replica slack).
                                 constexpr float kOverscan = 2.0f;
+                                constexpr float kReplicaSlack = 0.25f;
                                 const uint32_t adaptive_w =
                                     sel > 0.001f
                                         ? static_cast<uint32_t>(
                                               static_cast<float>(k) / sel *
-                                              kOverscan)
+                                              kOverscan *
+                                              (1.0f + kReplicaSlack))
                                         : k * 200u;
                                 W = std::max(W, adaptive_w);
                                 W = std::max(W, k * 10u);  // floor
@@ -2109,13 +2120,17 @@ void IVFTreeIndex::search_batch(
                     if (!qcfg.predicates.empty()) {
                         // Adaptive W: see search() — the heap collects
                         // top-W by PQ distance without predicate filtering;
-                        // 2x overscan over k/selectivity suffices.
+                        // 2x overscan over k/selectivity suffices, plus the
+                        // closure-replication slack (W-cut precedes dedup —
+                        // see search()).
                         constexpr float kOverscan = 2.0f;
+                        constexpr float kReplicaSlack = 0.25f;
                         const uint32_t adaptive_w =
                             rscratch.selectivity > 0.001f
                                 ? static_cast<uint32_t>(
                                       static_cast<float>(k) /
-                                      rscratch.selectivity * kOverscan)
+                                      rscratch.selectivity * kOverscan *
+                                      (1.0f + kReplicaSlack))
                                 : k * 200u;
                         W = std::max(W, adaptive_w);
                         W = std::max(W, k * 10u);  // floor
@@ -2588,7 +2603,13 @@ void IVFTreeIndex::search_batch(
                 if (i >= nq) break;
                 auto& s = qs[i];
                 if (s.fallback) {
-                    results[i] = search(s.query, k, config);
+                    // Per-query effective config: the fallback path is
+                    // predicate-driven, so it MUST see this query's
+                    // predicates — the base `config` may not carry them
+                    // (per_query_predicates callers).
+                    SearchConfig qcfg = config;
+                    qcfg.predicates = *s.predicates;
+                    results[i] = search(s.query, k, qcfg);
                     fallback_count.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
@@ -2649,37 +2670,63 @@ std::vector<Candidate> IVFTreeIndex::search_brute_force_filtered(
     }
     const uint32_t summary_size = manifest_.summary_size;
 
-    // Walk the tree to collect ALL leaf pages. We need a full tree walk,
-    // not just routed candidates — at extreme low selectivity, the matching
-    // leaves may be in subtrees that routing wouldn't visit.
+    // PRUNED walk: skip child entries whose (sub)tree summary rules out all
+    // predicate matches. Conservative on BUILD-TIME summaries — but inserts
+    // only widen LEAF summaries, leaving these ancestors stale-narrow, and
+    // an inserted out-of-range value then matches no ancestor. That case is
+    // recognizable: the pruned walk yields zero leaves. Retry unpruned
+    // (the per-leaf summary check below reads the FRESH leaf summaries, so
+    // inserted rows are still found). Known residual corner, documented:
+    // partial staleness — an out-of-range insert into a large-k_root tree
+    // whose OTHER subtrees legitimately match a rare predicate — prunes to
+    // leaf's leaf extent that misses the inserted row's leaf.
     struct LeafInfo { PageId page; uint64_t pages; };
     std::vector<LeafInfo> all_leaves;
 
     const uint32_t cesize = child_entry_size(manifest_.dim, summary_size);
+    const uint32_t child_summary_off =
+        sizeof(ChildEntry) + manifest_.dim * sizeof(float16_t);
 
-    // Simple DFS from root.
-    std::vector<PageId> node_stack;
-    node_stack.push_back(superblock_.root_node_page());
-
-    while (!node_stack.empty()) {
-        const PageId page = node_stack.back();
-        node_stack.pop_back();
-        if (page == kInvalidPage) continue;
-        const uint8_t* node_ptr = mmap_base_ +
-            static_cast<uint64_t>(page) * kPageSize;
-        const auto* nh = reinterpret_cast<const TreeNodeHeader*>(node_ptr);
-        const uint8_t* p = node_ptr + sizeof(TreeNodeHeader);
-        for (uint32_t j = 0; j < nh->n_children; ++j) {
-            const auto* ce = reinterpret_cast<const ChildEntry*>(p);
-            if (ce->child_page == kInvalidPage) { p += cesize; continue; }
-            if (ce->is_leaf) {
-                all_leaves.push_back({leaf_table_[ce->child_page].page,
-                                      leaf_table_[ce->child_page].pages});
-            } else {
-                node_stack.push_back(ce->child_page);
+    auto dfs_collect_leaves = [&](bool prune) {
+        all_leaves.clear();
+        std::vector<PageId> node_stack;
+        node_stack.push_back(superblock_.root_node_page());
+        while (!node_stack.empty()) {
+            const PageId page = node_stack.back();
+            node_stack.pop_back();
+            if (page == kInvalidPage) continue;
+            const uint8_t* node_ptr = mmap_base_ +
+                static_cast<uint64_t>(page) * kPageSize;
+            const auto* nh =
+                reinterpret_cast<const TreeNodeHeader*>(node_ptr);
+            const uint8_t* p = node_ptr + sizeof(TreeNodeHeader);
+            for (uint32_t j = 0; j < nh->n_children; ++j) {
+                const auto* ce = reinterpret_cast<const ChildEntry*>(p);
+                if (ce->child_page == kInvalidPage) { p += cesize; continue; }
+                if (prune && summary_size > 0 &&
+                    !summary_may_match(p + child_summary_off, summary_size,
+                                       manifest_.schema, config.predicates,
+                                       pred_col_indices, geo_lng_col_indices)) {
+                    p += cesize;
+                    continue;  // PRUNED: subtree can't contain matches
+                }
+                if (ce->is_leaf) {
+                    all_leaves.push_back({leaf_table_[ce->child_page].page,
+                                          leaf_table_[ce->child_page].pages});
+                } else {
+                    node_stack.push_back(ce->child_page);
+                }
+                p += cesize;
             }
-            p += cesize;
         }
+    };
+
+    dfs_collect_leaves(/*prune=*/true);
+    if (all_leaves.empty() && summary_size > 0 &&
+        !config.predicates.empty()) {
+        // Stale-ancestor signature (post-insert) — or genuinely no match;
+        // the per-leaf check below decides. Walk everything.
+        dfs_collect_leaves(/*prune=*/false);
     }
 
     const MetricKind metric = coder_->metric();
@@ -2730,19 +2777,34 @@ std::vector<Candidate> IVFTreeIndex::search_brute_force_filtered(
         }
     }
 
-    // Sort by distance, return top-k.
-    if (results_loc.size() > k) {
-        std::nth_element(results_loc.begin(), results_loc.begin() + k,
-                         results_loc.end(),
-                         [](const ResultWithLoc& a, const ResultWithLoc& b) {
-                             return a.cand.dist < b.cand.dist;
-                         });
-        results_loc.resize(k);
-    }
+    // Dedup by row_id (closure replication stores a row in several leaves —
+    // and this path walks every surviving replica slot — keep the min-dist
+    // copy), then the engine-wide total order (dist, row_id DESC) from
+    // 746199b: deterministic ties, and freshly inserted rows stay
+    // searchable among equal-distance rows (insert-searchability contract).
     std::sort(results_loc.begin(), results_loc.end(),
               [](const ResultWithLoc& a, const ResultWithLoc& b) {
+                  if (a.cand.row_id != b.cand.row_id)
+                      return a.cand.row_id < b.cand.row_id;
                   return a.cand.dist < b.cand.dist;
               });
+    auto last_loc = std::unique(results_loc.begin(), results_loc.end(),
+                                [](const ResultWithLoc& a,
+                                   const ResultWithLoc& b) {
+                                    return a.cand.row_id == b.cand.row_id;
+                                });
+    results_loc.erase(last_loc, results_loc.end());
+    const auto total_less_loc = [](const ResultWithLoc& a,
+                                   const ResultWithLoc& b) {
+        if (a.cand.dist != b.cand.dist) return a.cand.dist < b.cand.dist;
+        return a.cand.row_id > b.cand.row_id;
+    };
+    if (results_loc.size() > k) {
+        std::nth_element(results_loc.begin(), results_loc.begin() + k,
+                         results_loc.end(), total_less_loc);
+        results_loc.resize(k);
+    }
+    std::sort(results_loc.begin(), results_loc.end(), total_less_loc);
     if (payload_locs) {
         payload_locs->clear();
         payload_locs->reserve(results_loc.size());
