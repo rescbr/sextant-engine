@@ -742,6 +742,15 @@ private:
                                uint32_t new_leaf_pages,
                                PageAllocator& alloc);
 
+    /// Widen every ancestor's child-entry summary along the root→leaf path
+    /// with the insert delta `add` (min/max widen + bloom OR, in-place).
+    /// Walks via the FILE (splits earlier in the same insert_batch may have
+    /// relocated nodes). Called per touched leaf after the eager leaf
+    /// summary merge — keeps ancestor pruning structures as fresh as the
+    /// leaf ones (format v2 freshness contract).
+    void widen_ancestor_summaries_(uint32_t leaf_id,
+                                    const std::vector<uint8_t>& add);
+
     /// Update one child entry in an internal node (used when a child node
     /// relocates during split). Reads the node at node_page, updates the
     /// child_page/child_pages of the given slot, writes back.

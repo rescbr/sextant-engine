@@ -14,7 +14,7 @@ namespace sextant::tree {
 /// Manifest format version. The manifest declares this in [meta]; parsing
 /// rejects any other value. Bump when the format changes incompatibly
 /// (all pre-v1 trees were dev-only and are expected to be rebuilt).
-constexpr int64_t kManifestFormatVersion = 1;
+constexpr int64_t kManifestFormatVersion = 2;
 
 namespace {
 

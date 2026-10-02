@@ -1823,4 +1823,181 @@ TEST(TreeInsertDelete, ManifestNVectorCountTracksMutations) {
     std::filesystem::remove(tree_path);
 }
 
+// ===========================================================================
+// Filter summary freshness (format v2)
+// ===========================================================================
+
+// Freshness contract (docs/filter-summary-freshness-design.md §5): insert →
+// filtered search must find the rows through BOTH route decisions —
+//   (a) a rare inserted value (blooms say no → estimate ≈ 0 → brute-force
+//       fallback finds it on CORRECT data, not on staleness),
+//   (b) a common inserted value (many bloom hits → routed path, where the
+//       freshly widened ancestors no longer prune away truth),
+//   (c) the adversarial corner (defect 1's reproducer): large-k_root build,
+//       out-of-range insert into subtree A while another subtree's RANGE
+//       covers the value — pre-v2 the stale range-overlap estimate cleared
+//       the 1% fallback threshold and A was pruned by its stale summary.
+// Self-retrieval (query = the inserted vector, filter on its own value) is
+// the sharpest probe: any route that prunes the row's own leaf loses the
+// row's own row_id at distance ~0.
+TEST(TreeInsertDelete, InsertFilterFreshnessBothRoutes) {
+    const uint32_t dim = 16;
+    const uint32_t n = 3200;
+    const std::string base_path = "tree_freshness_test.fbin";
+    const std::string tree_path = temp_path(".tree");
+    std::filesystem::remove(tree_path);
+
+    // 64 root children: a stale range-overlap estimate of 1/64 ≈ 1.6%
+    // clears the 1% fallback threshold — the defect-1 trigger. With blooms
+    // the same data lands on the correct side of the threshold instead.
+    write_test_fbin(base_path, n, dim, /*n_clusters=*/64, /*seed=*/1234);
+
+    Schema schema;
+    schema.columns.push_back({"year", ColumnType::Int32});
+
+    // Base years 2000..2023 everywhere (24 distinct ≤ kBloomThreshold →
+    // numeric blooms), plus a RARE in-range 2099 (8 rows) so at least one
+    // subtree's [min,max] covers 2099 before any insert — the "another
+    // subtree's range" leg of corner (c).
+    std::vector<ColumnData> filter_data(1);
+    filter_data[0].type = ColumnType::Int32;
+    filter_data[0].fixed_data.resize(static_cast<size_t>(n) * 4);
+    for (uint32_t i = 0; i < n; ++i) {
+        const int32_t year =
+            (i >= n - 8) ? 2099 : 2000 + static_cast<int32_t>(i % 24);
+        std::memcpy(&filter_data[0].fixed_data[static_cast<size_t>(i) * 4],
+                    &year, 4);
+    }
+
+    IVFTreeIndex::BuildConfig cfg;
+    cfg.params.metric = MetricKind::L2Sq;
+    cfg.params.quantizer_type = "pq";
+    cfg.params.pq4_m = 8;
+    cfg.params.scan_pq_bits = 4;
+    cfg.params.closure_epsilon = -1.0f;
+    cfg.k_root = 64;
+    cfg.leaf_capacity = 200;
+    cfg.num_threads = 4;
+    cfg.adaptive_probe_gap = 0.0f;
+    cfg.filter_schema = schema;
+    cfg.filter_column_data = filter_data;
+
+    ([&]{ FbinSource s(base_path); return IVFTreeIndex::build_streaming_pca(s, tree_path, cfg); })();
+    auto idx = IVFTreeIndex::open(tree_path, 0, 1, 0, /*writable=*/true);
+    EXPECT_GE(idx->live_count(), n);
+
+    uint64_t fbin_n;
+    uint32_t fbin_dim;
+    auto base_data = read_fbin(base_path, fbin_n, fbin_dim);
+
+    // Insert helper: `count` vectors near base vector `src`, all carrying
+    // `year`, unique row_ids from n upward. The backing storage must
+    // outlive insert_batch, so it lives in the caller's scope.
+    RowId next_row = n;
+    auto insert_with_year = [&](int32_t year, uint32_t count, uint32_t src,
+                                std::vector<float>& storage) {
+        std::vector<IVFTreeIndex::InsertPoint> points;
+        std::mt19937 rng(777 + static_cast<uint32_t>(year));
+        // Reserve FIRST: InsertPoints hold raw pointers into `storage`, so
+        // any later reallocation would dangle them (ASAN use-after-free).
+        storage.reserve(storage.size() + static_cast<size_t>(count) * dim);
+        for (uint32_t i = 0; i < count; ++i) {
+            storage.resize(storage.size() + dim);
+            float* v = storage.data() + storage.size() - dim;
+            for (uint32_t d = 0; d < dim; ++d)
+                v[d] = base_data[static_cast<size_t>(src) * dim + d] +
+                       std::uniform_real_distribution<float>(-0.05f, 0.05f)(rng);
+            std::vector<ColumnData> fv(1);
+            fv[0].type = ColumnType::Int32;
+            fv[0].fixed_data.resize(4);
+            std::memcpy(fv[0].fixed_data.data(), &year, 4);
+            points.push_back({v, next_row++, std::move(fv), {}});
+        }
+        idx->insert_batch(points);
+    };
+
+    // Filtered self-retrieval + completeness: every inserted row_id must be
+    // discoverable with its own vector as the query.
+    auto collect_found = [&](int32_t year, const std::vector<float>& storage,
+                             uint32_t count, uint32_t k) {
+        Predicate pred;
+        pred.column = "year";
+        pred.op = PredicateOp::Eq;
+        pred.value = static_cast<double>(year);
+        std::unordered_set<RowId> found;
+        for (uint32_t i = 0; i < count; ++i) {
+            SearchConfig scfg;
+            // k covers ALL matches of the value (base rows too — e.g. the
+            // rare base 2099s contribute 8 extra matches in corner (c)), so
+            // the assertion is about REACHABILITY, not top-k ranking.
+            scfg.k = k;
+            scfg.n_probe = 8;
+            scfg.adaptive_probe_gap = 0.0f;
+            scfg.predicates = {pred};
+            auto results = idx->search(
+                storage.data() + static_cast<size_t>(i) * dim, scfg.k, scfg);
+            for (const auto& c : results) found.insert(c.row_id);
+        }
+        return found;
+    };
+
+    // --- (a) rare inserted value, absent from every subtree ---
+    {
+        const uint32_t count = 12;
+        std::vector<float> storage;
+        insert_with_year(3050, count, /*src=*/100, storage);
+        const auto found = collect_found(3050, storage, count, 64);
+        for (RowId r = n; r < n + count; ++r)
+            EXPECT_TRUE(found.count(r))
+                << "(a) fallback route lost inserted row " << r
+                << " (year=3050)";
+    }
+
+    // --- (b) common inserted value: routed path with fresh ancestors ---
+    {
+        const uint32_t count = 12;
+        std::vector<float> storage;
+        insert_with_year(2012, count, /*src=*/200, storage);
+        const auto found = collect_found(2012, storage, count, 64);
+        for (RowId r = n + 12; r < n + 24; ++r)
+            EXPECT_TRUE(found.count(r))
+                << "(b) routed path lost inserted row " << r
+                << " (year=2012)";
+    }
+
+    // --- (c) adversarial corner: out-of-range insert into a subtree while
+    // another subtree's range covers the value (the rare base 2099) ---
+    {
+        const uint32_t count = 12;
+        std::vector<float> storage;
+        insert_with_year(2099, count, /*src=*/300, storage);
+        const auto found = collect_found(2099, storage, count, 64);
+        for (RowId r = n + 24; r < n + 36; ++r)
+            EXPECT_TRUE(found.count(r))
+                << "(c) adversarial corner lost inserted row " << r
+                << " (year=2099, covered by another subtree's range)";
+    }
+
+    // --- (d) split path: enough same-neighborhood rows to split the target
+    // leaf (>2×leaf_capacity); the split's new parent entry must inherit a
+    // sound (over-approximating) summary. ---
+    {
+        const uint32_t count = 450;  // > 2 × leaf_capacity (200)
+        std::vector<float> storage;
+        insert_with_year(2077, count, /*src=*/0, storage);
+        // k = count: all 450 matches fit in the result heap, so a miss is
+        // unreachability, not PQ tie-ranking among near-duplicate vectors.
+        const auto found = collect_found(2077, storage, count, count);
+        uint32_t missing = 0;
+        for (RowId r = n + 36; r < n + 36 + count; ++r)
+            if (!found.count(r)) ++missing;
+        EXPECT_EQ(missing, 0u)
+            << "(d) split path lost " << missing << " of " << count
+            << " inserted rows (year=2077)";
+    }
+
+    std::filesystem::remove(base_path);
+    std::filesystem::remove(tree_path);
+}
+
 }  // namespace sextant::tree

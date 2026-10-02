@@ -339,17 +339,85 @@ inline bool bloom_check(const uint8_t* bloom, uint16_t n_bits, uint32_t hash) {
 // Numeric selectivity estimation from root-level summaries (§3.9)
 // ===========================================================================
 
-/// Estimate the selectivity of a single numeric predicate by scanning
-/// root-level summary min/max ranges. Returns the fraction of root children
-/// whose [min, max] overlaps the predicate's matching range.
+/// The designed false-positive rate of the summary blooms. Derivation (see
+/// bloom_bits_for in filter_column_write.hpp): the bit budget is sized for a
+/// 1% target at the OPTIMAL k, m/n = -ln(0.01)/ln(2)² ≈ 9.585 bits/element,
+/// but the probe count is fixed at kBloomK = 3. The realized rate is
+/// (1 - e^{-3/9.585})^3 = (1 - e^{-0.3130})^3 = 0.7314^3 ≈ 0.0194. Hardcoded
+/// (std::exp is not constexpr); keep in sync with bloom_bits_for / kBloomK.
+inline constexpr double kBloomDesignedFpr = 0.0194;
+
+/// Locate the numeric-bloom entry for `col_idx` in a v2 summary.
+/// Returns the entry's bloom pointer and n_bits via out-params; returns
+/// nullptr when the summary has no bloom for the column (pre-v2 layout or
+/// n_bits == 0 — an untracked high-cardinality column).
+inline const uint8_t* find_numeric_bloom(const uint8_t* summary,
+                                          uint32_t summary_size,
+                                          uint32_t col_idx,
+                                          uint16_t* n_bits_out) {
+    if (summary_size == 0 || summary == nullptr) return nullptr;
+    const uint32_t bloom_alloc = Schema::bloom_max_bytes(kBloomThreshold);
+    const uint8_t* p = summary;
+    const uint8_t n_numeric = *p++;
+    p += static_cast<size_t>(n_numeric) * 17;
+    const uint8_t n_bloom = *p++;
+    for (uint8_t i = 0; i < n_bloom; ++i) {
+        const uint8_t cid = *p++;
+        uint16_t nb;
+        std::memcpy(&nb, p, 2); p += 2;
+        if (cid == col_idx) {
+            if (nb == 0) return nullptr;  // no bloom for this column
+            *n_bits_out = nb;
+            return p;
+        }
+        p += bloom_alloc;
+    }
+    return nullptr;
+}
+
+/// Locate the string-bloom entry for `col_idx` (same shape as numeric).
+inline const uint8_t* find_string_bloom(const uint8_t* summary,
+                                          uint32_t summary_size,
+                                          uint32_t col_idx,
+                                          uint16_t* n_bits_out) {
+    if (summary_size == 0 || summary == nullptr) return nullptr;
+    const uint32_t bloom_alloc = Schema::bloom_max_bytes(kBloomThreshold);
+    const uint8_t* p = summary;
+    const uint8_t n_numeric = *p++;
+    p += static_cast<size_t>(n_numeric) * 17;
+    const uint8_t n_num_bloom = *p++;
+    p += static_cast<size_t>(n_num_bloom) * (3 + bloom_alloc);
+    const uint8_t n_string = *p++;
+    for (uint8_t i = 0; i < n_string; ++i) {
+        const uint8_t cid = *p++;
+        uint16_t nb;
+        std::memcpy(&nb, p, 2); p += 2;
+        if (cid == col_idx) {
+            if (nb == 0) return nullptr;
+            *n_bits_out = nb;
+            return p;
+        }
+        p += bloom_alloc;
+    }
+    return nullptr;
+}
+
+/// Estimate the selectivity of a single numeric predicate from root-level
+/// child summaries.
 ///
-/// For range predicates (gt, ge, lt, le, between, eq), the "matching range"
-/// is the set of values that satisfy the predicate. For Eq, the matching range
-/// is [value, value] (a point). We check if that point falls within [min, max].
+/// Eq predicates (the 0-D membership case): count root children whose
+/// numeric bloom for the column contains h(pred.value), subtract the
+/// expected false-positive count (fpr · n_root) so a large fanout cannot
+/// inflate a true-zero estimate to ~2% — right at the fallback threshold —
+/// and return the corrected fraction. A child without a numeric bloom for
+/// the column (untracked high-cardinality numeric) falls back to the
+/// min/max range-overlap signal for that child, conservatively counted as
+/// a hit when the point lies inside [min, max].
 ///
-/// This is an OVERESTIMATE of true selectivity (uniform distribution assumed
-/// within each subtree), which is conservative for W sizing — better to
-/// over-scan than under-scan.
+/// Range predicates (gt/ge/lt/le/between) keep min/max semantics: the
+/// fraction of root children whose [min, max] overlaps the matching range.
+/// This is an OVERESTIMATE of true selectivity (uniform distribution
+/// assumed within each subtree), which is conservative for W sizing.
 ///
 /// `root_summaries` = array of pointers to each root child's summary region.
 /// `n_root_children` = number of root children.
@@ -374,12 +442,30 @@ inline float estimate_numeric_selectivity(
         default: return 1.0f;  // NotEq, In, NotIn: can't estimate range.
     }
 
-    // Count root children whose [min, max] overlaps [lo, hi].
+    const bool membership = (pred.op == PredicateOp::Eq);
+    const uint32_t probe_hash = membership
+        ? filter_hash_numeric(pred.value) : 0;
+
+    // Count root children whose summary says they CAN contain a match.
     uint32_t matching = 0;
     for (uint32_t c = 0; c < n_root_children; ++c) {
         if (!root_summaries[c]) continue;
-        // Parse this root child's summary to find the numeric range for col_idx.
-        const uint8_t* p = root_summaries[c];
+        const uint8_t* summary = root_summaries[c];
+
+        if (membership) {
+            // Bloom membership first (the fresh, range-independent signal).
+            uint16_t n_bits = 0;
+            const uint8_t* bloom = find_numeric_bloom(summary, summary_size,
+                                                       col_idx, &n_bits);
+            if (bloom != nullptr) {
+                if (bloom_check(bloom, n_bits, probe_hash)) ++matching;
+                continue;
+            }
+            // No bloom for this column → min/max range signal for this child.
+        }
+
+        // Range-overlap signal (range predicates; bloom-less Eq children).
+        const uint8_t* p = summary;
         const uint8_t n_numeric = *p++;
         for (uint8_t i = 0; i < n_numeric; ++i) {
             const uint8_t cid = *p++;
@@ -394,7 +480,53 @@ inline float estimate_numeric_selectivity(
         }
     }
 
+    if (membership) {
+        // FP-correct for fanout: with n_root ≈ 256 children each carrying an
+        // independent ~2% bloom FP chance, a true-zero value still hits ~5
+        // children — enough to look non-rare and skip the (correct) fallback.
+        const double hits_adj = std::max(
+            0.0, static_cast<double>(matching) -
+                        kBloomDesignedFpr * static_cast<double>(n_root_children));
+        return static_cast<float>(hits_adj /
+                                  static_cast<double>(n_root_children));
+    }
+
     return static_cast<float>(matching) / static_cast<float>(n_root_children);
+}
+
+/// Estimate the selectivity of a string Eq predicate from root-level string
+/// blooms — same membership treatment as numeric Eq. Used when the
+/// cardinality table is absent (historically that case returned 1.0, i.e.
+/// "no information"). A child whose string bloom is absent (high-cardinality
+/// column) counts as a hit (conservative).
+inline float estimate_string_selectivity(
+    const uint8_t* const* root_summaries, uint32_t n_root_children,
+    uint32_t summary_size, uint32_t col_idx, const Predicate& pred) {
+
+    if (n_root_children == 0 || summary_size == 0) return 1.0f;
+    if (pred.op != PredicateOp::Eq) return 1.0f;  // membership only for Eq
+
+    const uint32_t probe_hash = filter_hash(pred.str_value);
+    uint32_t hits = 0;
+    uint32_t with_bloom = 0;
+    for (uint32_t c = 0; c < n_root_children; ++c) {
+        if (!root_summaries[c]) continue;
+        uint16_t n_bits = 0;
+        const uint8_t* bloom = find_string_bloom(root_summaries[c],
+                                                  summary_size, col_idx,
+                                                  &n_bits);
+        if (bloom == nullptr) {
+            ++hits;  // no bloom → conservative hit
+            continue;
+        }
+        ++with_bloom;
+        if (bloom_check(bloom, n_bits, probe_hash)) ++hits;
+    }
+    // FP-correct only over the children that actually probed a bloom; the
+    // bloom-less children contributed conservative (certain) hits.
+    const double fp = kBloomDesignedFpr * static_cast<double>(with_bloom);
+    const double hits_adj = std::max(0.0, static_cast<double>(hits) - fp);
+    return static_cast<float>(hits_adj / static_cast<double>(n_root_children));
 }
 
 }  // namespace sextant::tree

@@ -5,6 +5,7 @@
 #include "tree/page_file.hpp"
 #include "tree/superblock.hpp"
 #include "tree/filter_scan.hpp"  // eval_predicate_geo, haversine_km, summary_may_match
+#include "tree/filter_column_write.hpp"  // merge algebra: merge_filter_summary
 
 #include <sextant/column_data.hpp>
 #include <sextant/error.hpp>
@@ -763,6 +764,39 @@ TEST(TreeFilterColumns, InternalNodeSummariesPopulated) {
         break;  // only inspect the first non-empty L2 node
     }
 
+    // --- Merge algebra (format v2 design §5): every ancestor summary must
+    // equal the OR of the leaf summaries beneath it. merge_filter_summary is
+    // associative and commutative (min/max widen, bloom OR, n_bits = max), so
+    // the propagated ancestor is byte-identical to any merge order. ---
+    for (uint32_t c = 0; c < rh->n_children; ++c) {
+        const uint8_t* p = root_buf.data() + sizeof(TreeNodeHeader)
+                           + static_cast<uint64_t>(c) * cesize;
+        const auto* ce = reinterpret_cast<const ChildEntry*>(p);
+        if (ce->child_page == kInvalidPage) continue;
+
+        std::vector<uint8_t> node_buf(
+            static_cast<size_t>(ce->child_pages) * kPageSize);
+        file.read_pages(ce->child_page, ce->child_pages, node_buf.data());
+        const auto* nh = reinterpret_cast<const TreeNodeHeader*>(
+            node_buf.data());
+
+        const uint32_t ssz = schema.summary_size();
+        std::vector<uint8_t> merged(ssz, 0);
+        init_empty_summary(merged.data(), ssz, schema);
+        uint32_t n_live = 0;
+        for (uint32_t j = 0; j < nh->n_children; ++j) {
+            const uint8_t* cp = node_buf.data() + sizeof(TreeNodeHeader)
+                                + static_cast<uint64_t>(j) * cesize;
+            const auto* lce = reinterpret_cast<const ChildEntry*>(cp);
+            if (lce->child_page == kInvalidPage) continue;
+            merge_filter_summary(merged.data(), cp + summary_off, ssz);
+            ++n_live;
+        }
+        ASSERT_GT(n_live, 0u);
+        EXPECT_EQ(std::memcmp(merged.data(), p + summary_off, ssz), 0)
+            << "root child " << c << " summary != OR of its leaf summaries";
+    }
+
     std::filesystem::remove(base_path);
     std::filesystem::remove(tree_path);
 }
@@ -1204,6 +1238,9 @@ TEST(GeoPredicate, SummaryMayMatchGeoBox) {
     push_u8(2);                 // 2 numeric entries
     push_u8(0); push_f64(36.0); push_f64(39.0);  // col 0 (lat): [36, 39]
     push_u8(1); push_f64(-124.0); push_f64(-120.0);  // col 1 (lng): [-124, -120]
+    // v2 numeric-bloom section: 2 slots, n_bits = 0, zeroed bloom budget.
+    push_u8(2);
+    sum.insert(sum.end(), 2 * (1 + 2 + Schema::bloom_max_bytes(kBloomThreshold)), 0);
     push_u8(0);  // n_string
     push_u8(0);  // n_set
 
@@ -1254,6 +1291,9 @@ TEST(GeoPredicate, SummaryMayMatchGeoRadius) {
     push_u8(2);
     push_u8(0); push_f64(36.0); push_f64(39.0);
     push_u8(1); push_f64(-124.0); push_f64(-120.0);
+    // v2 numeric-bloom section: 2 empty slots (n_bits = 0).
+    push_u8(2);
+    sum.insert(sum.end(), 2 * (1 + 2 + Schema::bloom_max_bytes(kBloomThreshold)), 0);
     push_u8(0); push_u8(0);
 
     Schema schema;
@@ -1998,6 +2038,330 @@ TEST(TreeFilterColumns, FilteredResultsUniqueSortedAndComplete) {
             }
         }
     }
+
+    std::filesystem::remove(base_path);
+    std::filesystem::remove(tree_path);
+}
+
+/// Read all vectors from a .fbin file (local helper for raw query access).
+std::vector<float> read_fbin(const std::string& path, uint64_t& n_out,
+                              uint32_t& dim_out) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    uint32_t header[2];
+    if (std::fread(header, sizeof(uint32_t), 2, f) != 2) return {};
+    n_out = header[0];
+    dim_out = header[1];
+    std::vector<float> data(n_out * dim_out);
+    if (std::fread(data.data(), sizeof(float), n_out * dim_out, f)
+        != static_cast<uint64_t>(n_out) * dim_out) return {};
+    std::fclose(f);
+    return data;
+}
+
+// ===========================================================================
+// Format v2: membership-aware estimation + post-insert merge algebra
+// ===========================================================================
+
+// Estimator parity + FP floor (design §5): on a 128-fanout fixture the
+// bloom-based Eq estimate must (a) track the fraction of root children whose
+// subtree actually contains the value, and (b) keep a value ABSENT from the
+// entire tree below the 1% fallback threshold — without the fanout FP
+// correction, ~2% designed FPR × 128 children ≈ 2.5 spurious hits ≈ 2%,
+// right at (or above) the threshold.
+TEST(TreeFilterColumns, NumericBloomEstimatorParityAndAbsentFloor) {
+    const uint64_t n = 5120;
+    const uint32_t dim = 16;
+    const uint32_t n_clusters = 128;
+    const std::string base_path = write_test_fbin(
+        "tree_filter_estimator.fbin", n, dim, n_clusters, 5);
+    const std::string tree_path = (std::filesystem::temp_directory_path() /
+                                   "tree_filter_estimator.tree").string();
+    std::filesystem::remove(tree_path);
+
+    Schema schema;
+    schema.columns.push_back({"code", ColumnType::Int32});
+    schema.columns.push_back({"category", ColumnType::String});
+
+    std::vector<ColumnData> filter_data(2);
+    filter_data[0].type = ColumnType::Int32;
+    filter_data[1].type = ColumnType::String;
+    filter_data[0].fixed_data.resize(n * 4);
+    for (uint64_t i = 0; i < n; ++i) {
+        const int32_t code = 100 + static_cast<int32_t>(i % 20);
+        std::memcpy(&filter_data[0].fixed_data[i * 4], &code, 4);
+        std::string cat = "cat_" + std::to_string(i % 10);
+        filter_data[1].str_offsets.push_back(
+            static_cast<uint32_t>(filter_data[1].str_data.size()));
+        filter_data[1].str_lengths.push_back(
+            static_cast<uint16_t>(cat.size()));
+        filter_data[1].str_data.insert(filter_data[1].str_data.end(),
+                                       cat.data(), cat.data() + cat.size());
+    }
+
+    IVFTreeIndex::BuildConfig cfg;
+    cfg.params.metric = MetricKind::L2Sq;
+    cfg.params.quantizer_type = "pq";
+    cfg.params.pq4_m = 8;
+    cfg.params.scan_pq_bits = 4;
+    cfg.params.partition_balance_factor = 4.0f;
+    cfg.params.closure_epsilon = -1.0f;
+    cfg.k_root = 128;       // large fanout: the FP-correction stress case
+    cfg.leaf_capacity = 200;
+    cfg.pca_dims = 16;
+    cfg.max_lloyd_passes = 2;
+    cfg.num_threads = 4;
+    cfg.filter_schema = schema;
+    cfg.filter_column_data = filter_data;
+
+    ([&]{ FbinSource s(base_path); return IVFTreeIndex::build_streaming_pca(s, tree_path, cfg); })();
+
+    // Read the root extent directly and gather per-child summary pointers.
+    PageFile file(tree_path, PageFileMode::ReadOnly);
+    Superblock sb;
+    sb.load(file);
+    const PageId root_page = sb.root_node_page();
+    const uint32_t root_pages = sb.root_node_pages();
+    std::vector<uint8_t> root_buf(static_cast<size_t>(root_pages) * kPageSize);
+    file.read_pages(root_page, root_pages, root_buf.data());
+    const auto* rh = reinterpret_cast<const TreeNodeHeader*>(root_buf.data());
+    ASSERT_GE(rh->n_children, 128u);  // the large-fanout precondition
+
+    const uint32_t cesize = child_entry_size(dim, schema.summary_size());
+    const uint32_t summary_off = sizeof(ChildEntry) + dim * sizeof(float16_t);
+    const uint32_t ssz = schema.summary_size();
+
+    // Ground truth per root child: does the subtree's (OR of leaf) numeric
+    // bloom contain h(v)? Leaf blooms are near-exact (small distinct counts),
+    // so this is a faithful presence oracle. NB: the root summary equals the
+    // OR of leaf summaries (merge algebra), so the estimator's raw hit count
+    // matches this exactly; the FP correction then subtracts ≤ fpr·n_root.
+    auto subtree_contains = [&](uint32_t root_child, uint32_t hash) -> bool {
+        const uint8_t* rp = root_buf.data() + sizeof(TreeNodeHeader)
+                            + static_cast<uint64_t>(root_child) * cesize;
+        const auto* rce = reinterpret_cast<const ChildEntry*>(rp);
+        if (rce->is_leaf || rce->child_page == kInvalidPage) {
+            uint16_t nb = 0;
+            const uint8_t* b = find_numeric_bloom(rp + summary_off, ssz, 0, &nb);
+            return b && bloom_check(b, nb, hash);
+        }
+        std::vector<uint8_t> node_buf(
+            static_cast<size_t>(rce->child_pages) * kPageSize);
+        file.read_pages(rce->child_page, rce->child_pages, node_buf.data());
+        const auto* nh = reinterpret_cast<const TreeNodeHeader*>(
+            node_buf.data());
+        for (uint32_t j = 0; j < nh->n_children; ++j) {
+            const uint8_t* cp = node_buf.data() + sizeof(TreeNodeHeader)
+                                + static_cast<uint64_t>(j) * cesize;
+            const auto* lce = reinterpret_cast<const ChildEntry*>(cp);
+            if (lce->child_page == kInvalidPage) continue;
+            uint16_t nb = 0;
+            const uint8_t* b = find_numeric_bloom(cp + summary_off, ssz, 0, &nb);
+            if (b && bloom_check(b, nb, hash)) return true;
+        }
+        return false;
+    };
+
+    std::vector<const uint8_t*> root_summaries(rh->n_children);
+    for (uint32_t c = 0; c < rh->n_children; ++c)
+        root_summaries[c] = root_buf.data() + sizeof(TreeNodeHeader)
+                            + static_cast<uint64_t>(c) * cesize + summary_off;
+
+    for (int32_t v = 100; v < 120; ++v) {
+        Predicate pred;
+        pred.column = "code";
+        pred.op = PredicateOp::Eq;
+        pred.value = static_cast<double>(v);
+
+        uint32_t truth_hits = 0;
+        for (uint32_t c = 0; c < rh->n_children; ++c)
+            if (subtree_contains(c, filter_hash_numeric(static_cast<double>(v))))
+                ++truth_hits;
+        const float truth = static_cast<float>(truth_hits) /
+                            static_cast<float>(rh->n_children);
+        ASSERT_GT(truth, 0.0f) << "value " << v << " vanished from the tree";
+
+        const float est = estimate_numeric_selectivity(
+            root_summaries.data(), static_cast<uint32_t>(rh->n_children),
+            ssz, schema, pred, /*col_idx=*/0);
+        // Raw bloom hits == truth (merge algebra); the correction subtracts
+        // at most fpr·n_root children. Allow a small slack for rounding.
+        EXPECT_GE(est, truth - 0.03f) << "value " << v << ": est " << est
+                                      << " under truth " << truth;
+        EXPECT_LE(est, truth + 0.03f) << "value " << v << ": est " << est
+                                      << " over truth " << truth;
+    }
+
+    // Absent value on a large fanout: MUST stay below the 1% fallback
+    // threshold (this is the FP-correction contract).
+    {
+        Predicate pred;
+        pred.column = "code";
+        pred.op = PredicateOp::Eq;
+        pred.value = 999999.0;
+        const float est = estimate_numeric_selectivity(
+            root_summaries.data(), static_cast<uint32_t>(rh->n_children),
+            ssz, schema, pred, /*col_idx=*/0);
+        EXPECT_LT(est, 0.01f)
+            << "absent value estimates " << est << " — the fanout FP "
+               "correction is broken and the fallback will never trigger";
+    }
+
+    // String Eq over the existing string blooms (card_table_ absent path).
+    {
+        Predicate pred;
+        pred.column = "category";
+        pred.op = PredicateOp::Eq;
+        pred.str_value = "cat_3";
+        const float est = estimate_string_selectivity(
+            root_summaries.data(), static_cast<uint32_t>(rh->n_children),
+            ssz, /*col_idx=*/1, pred);
+        EXPECT_GE(est, 0.05f);  // present in a sizable fraction of subtrees
+
+        pred.str_value = "zzz_absent_everywhere";
+        const float est_absent = estimate_string_selectivity(
+            root_summaries.data(), static_cast<uint32_t>(rh->n_children),
+            ssz, /*col_idx=*/1, pred);
+        EXPECT_LT(est_absent, 0.01f);
+    }
+
+    std::filesystem::remove(base_path);
+    std::filesystem::remove(tree_path);
+}
+
+// Post-insert merge algebra (design §5): after insert_batch (including a
+// leaf split), every ancestor's child-entry summary must be a SUPERSET of
+// the OR of the leaf summaries beneath it. Superset, not equality: splits
+// copy the pre-split summary into both children, so ancestors may over-
+// approximate — which is the safe direction (OR-structures only ever
+// over-approximate; that is the whole merge algebra).
+TEST(TreeFilterColumns, AncestorSummarySupersetAfterInsert) {
+    const uint64_t n = 800;
+    const uint32_t dim = 32;
+    const std::string base_path = write_test_fbin(
+        "tree_filter_superset.fbin", n, dim, /*n_clusters=*/10, 9);
+    const std::string tree_path = (std::filesystem::temp_directory_path() /
+                                   "tree_filter_superset.tree").string();
+    std::filesystem::remove(tree_path);
+
+    Schema schema;
+    schema.columns.push_back({"year", ColumnType::Int32});
+    schema.columns.push_back({"category", ColumnType::String});
+
+    IVFTreeIndex::BuildConfig cfg;
+    cfg.params.metric = MetricKind::L2Sq;
+    cfg.params.quantizer_type = "pq";
+    cfg.params.pq4_m = 8;
+    cfg.params.scan_pq_bits = 4;
+    cfg.params.closure_epsilon = -1.0f;
+    cfg.k_root = 8;          // depth=2 (8 < k_root_max_depth2)
+    cfg.leaf_capacity = 100;  // 150 same-neighborhood inserts force a split
+    cfg.num_threads = 2;
+    cfg.adaptive_probe_gap = 0.0f;
+    cfg.filter_schema = schema;
+    cfg.filter_column_data = make_filter_data_int32_string(n);
+
+    ([&]{ FbinSource s(base_path); return IVFTreeIndex::build_streaming_pca(s, tree_path, cfg); })();
+    auto idx = IVFTreeIndex::open(tree_path, 0, 1, 0, /*writable=*/true);
+
+    uint64_t fbin_n;
+    uint32_t fbin_dim;
+    auto base_data = read_fbin(base_path, fbin_n, fbin_dim);
+
+    // Insert 150 near-duplicate vectors (forces a split of the target leaf)
+    // carrying an out-of-range year and a brand-new category — both must be
+    // reflected in every ancestor on the root→leaf path afterward.
+    const uint32_t n_ins = 150;
+    std::vector<float> storage(n_ins * dim);
+    std::vector<IVFTreeIndex::InsertPoint> points;
+    for (uint32_t i = 0; i < n_ins; ++i) {
+        for (uint32_t d = 0; d < dim; ++d)
+            storage[i * dim + d] = base_data[d];
+        std::vector<ColumnData> fv(2);
+        fv[0].type = ColumnType::Int32;
+        int32_t year = 3050;
+        fv[0].fixed_data.resize(4);
+        std::memcpy(fv[0].fixed_data.data(), &year, 4);
+        fv[1].type = ColumnType::String;
+        fv[1].str_offsets = {0};
+        fv[1].str_lengths = {6};
+        fv[1].str_data = {'z', 'z', '_', 'n', 'e', 'w'};
+        points.push_back({&storage[i * dim],
+                          static_cast<RowId>(n + i), std::move(fv), {}});
+    }
+    idx->insert_batch(points);
+    idx.reset();  // flush + close before the raw-file verification pass
+
+    // Walk root → L2 → leaf entries; for every root child verify that
+    // merging the OR of its leaf summaries into a copy of the root child's
+    // summary changes nothing (i.e. ancestor ⊇ OR(leaves) componentwise:
+    // min/max wider-or-equal, bloom bits superset-or-equal).
+    PageFile file(tree_path, PageFileMode::ReadOnly);
+    Superblock sb;
+    sb.load(file);
+    std::vector<uint8_t> root_buf(
+        static_cast<size_t>(sb.root_node_pages()) * kPageSize);
+    file.read_pages(sb.root_node_page(), sb.root_node_pages(),
+                    root_buf.data());
+    const auto* rh = reinterpret_cast<const TreeNodeHeader*>(root_buf.data());
+
+    const uint32_t ssz = schema.summary_size();
+    const uint32_t cesize = child_entry_size(dim, ssz);
+    const uint32_t summary_off = sizeof(ChildEntry) + dim * sizeof(float16_t);
+
+    uint32_t checked = 0;
+    for (uint32_t c = 0; c < rh->n_children; ++c) {
+        const uint8_t* rp = root_buf.data() + sizeof(TreeNodeHeader)
+                            + static_cast<uint64_t>(c) * cesize;
+        const auto* rce = reinterpret_cast<const ChildEntry*>(rp);
+        if (rce->child_page == kInvalidPage) continue;
+
+        std::vector<uint8_t> node_buf(
+            static_cast<size_t>(rce->child_pages) * kPageSize);
+        file.read_pages(rce->child_page, rce->child_pages, node_buf.data());
+        const auto* nh = reinterpret_cast<const TreeNodeHeader*>(
+            node_buf.data());
+
+        std::vector<uint8_t> leaf_or(ssz, 0);
+        init_empty_summary(leaf_or.data(), ssz, schema);
+        uint32_t n_live = 0;
+        for (uint32_t j = 0; j < nh->n_children; ++j) {
+            const uint8_t* cp = node_buf.data() + sizeof(TreeNodeHeader)
+                                + static_cast<uint64_t>(j) * cesize;
+            const auto* lce = reinterpret_cast<const ChildEntry*>(cp);
+            if (lce->child_page == kInvalidPage) continue;
+            merge_filter_summary(leaf_or.data(), cp + summary_off, ssz);
+            ++n_live;
+        }
+        ASSERT_GT(n_live, 0u);
+
+        std::vector<uint8_t> ancestor(rp + summary_off, rp + summary_off + ssz);
+        merge_filter_summary(ancestor.data(), leaf_or.data(), ssz);
+        EXPECT_EQ(std::memcmp(ancestor.data(), rp + summary_off, ssz), 0)
+            << "root child " << c << " summary is NOT a superset of the OR "
+               "of its leaf summaries after insert";
+        ++checked;
+    }
+    EXPECT_GT(checked, 0u);
+
+    // And the inserted values must actually be IN the root summaries of the
+    // subtrees that received them (min/max widened, blooms carry the hash).
+    uint16_t nb = 0;
+    bool any_widened = false;
+    const uint32_t h3050 = filter_hash_numeric(3050.0);
+    const uint32_t hzznew = filter_hash(std::string_view("zz_new"));
+    for (uint32_t c = 0; c < rh->n_children; ++c) {
+        const uint8_t* rp = root_buf.data() + sizeof(TreeNodeHeader)
+                            + static_cast<uint64_t>(c) * cesize;
+        const auto* rce = reinterpret_cast<const ChildEntry*>(rp);
+        if (rce->child_page == kInvalidPage) continue;
+        const uint8_t* b = find_numeric_bloom(rp + summary_off, ssz, 0, &nb);
+        const uint8_t* sb2 = find_string_bloom(rp + summary_off, ssz, 1, &nb);
+        if ((b && bloom_check(b, nb, h3050)) ||
+            (sb2 && bloom_check(sb2, nb, hzznew)))
+            any_widened = true;
+    }
+    EXPECT_TRUE(any_widened)
+        << "no root summary carries the inserted year=3050 / zz_new values";
 
     std::filesystem::remove(base_path);
     std::filesystem::remove(tree_path);

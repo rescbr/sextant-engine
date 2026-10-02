@@ -438,6 +438,16 @@ IVFTreeIndex::RouteStatus IVFTreeIndex::route_query_(
                         static_cast<uint32_t>(root_children_.size()),
                         manifest_.summary_size, manifest_.schema,
                         pred, col_idx);
+                } else if (col.type == ColumnType::String &&
+                           pred.op == PredicateOp::Eq) {
+                    // Membership signal from the string blooms — the
+                    // card-table-less fallback for string Eq historically
+                    // returned 1.0 ("no information"), forcing the routed
+                    // path for rare values.
+                    s = estimate_string_selectivity(
+                        root_summaries.data(),
+                        static_cast<uint32_t>(root_children_.size()),
+                        manifest_.summary_size, col_idx, pred);
                 }
                 selectivity *= std::max(s, 0.0001f);
             }
@@ -2671,15 +2681,10 @@ std::vector<Candidate> IVFTreeIndex::search_brute_force_filtered(
     const uint32_t summary_size = manifest_.summary_size;
 
     // PRUNED walk: skip child entries whose (sub)tree summary rules out all
-    // predicate matches. Conservative on BUILD-TIME summaries — but inserts
-    // only widen LEAF summaries, leaving these ancestors stale-narrow, and
-    // an inserted out-of-range value then matches no ancestor. That case is
-    // recognizable: the pruned walk yields zero leaves. Retry unpruned
-    // (the per-leaf summary check below reads the FRESH leaf summaries, so
-    // inserted rows are still found). Known residual corner, documented:
-    // partial staleness — an out-of-range insert into a large-k_root tree
-    // whose OTHER subtrees legitimately match a rare predicate — prunes to
-    // leaf's leaf extent that misses the inserted row's leaf.
+    // predicate matches. Since format v2, insert widens LEAF and ANCESTOR
+    // summaries alike (widen_ancestor_summaries_), so these summaries are
+    // fresh; the zero-leaf retry below is a defensive assertion, not a
+    // workload signal — it firing means a freshness bug.
     struct LeafInfo { PageId page; uint64_t pages; };
     std::vector<LeafInfo> all_leaves;
 
@@ -2724,8 +2729,17 @@ std::vector<Candidate> IVFTreeIndex::search_brute_force_filtered(
     dfs_collect_leaves(/*prune=*/true);
     if (all_leaves.empty() && summary_size > 0 &&
         !config.predicates.empty()) {
-        // Stale-ancestor signature (post-insert) — or genuinely no match;
-        // the per-leaf check below decides. Walk everything.
+        // With fresh (v2-widened) ancestors this should never fire: either
+        // the data genuinely has no match, or a summary failed to widen.
+        // Loud warning either way — it now indicates a freshness bug, not a
+        // workload. The unpruned retry keeps the answer correct regardless
+        // (per-leaf checks below read the fresh leaf summaries).
+        spdlog::warn("[sextant] filtered fallback: summary-pruned DFS "
+                     "visited zero leaves — retrying unpruned. This "
+                     "signature indicates a stale filter summary "
+                     "(freshness bug), not a rare-value workload; the "
+                     "result is still complete but the pruned-DFS "
+                     "optimization was lost");
         dfs_collect_leaves(/*prune=*/false);
     }
 

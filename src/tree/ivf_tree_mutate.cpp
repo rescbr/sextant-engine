@@ -806,6 +806,21 @@ void IVFTreeIndex::add_child_to_parent_(uint32_t leaf_id, uint32_t new_leaf_id,
         ce->is_leaf = 1;
         float16_t* cent = reinterpret_cast<float16_t*>(p + sizeof(ChildEntry));
         std::memcpy(cent, cent1_fp16.data(), dim * sizeof(float16_t));
+        // Summary: copy the pre-split entry's summary (already widened by
+        // this batch's insert, since widen_ancestor_summaries_ ran before
+        // the split pass and add_child_to_parent_ re-reads the node from
+        // the FILE). The split copies the FULL old-leaf summary into BOTH
+        // children (split_leaf_ step 7), so the old entry's summary is a
+        // valid over-approximation for the sibling too. Leaving it zeroed
+        // would give the sibling a numeric [0,0] range — stale-narrow in
+        // the dangerous direction.
+        if (summary_size > 0) {
+            std::memcpy(p + sizeof(ChildEntry) + dim * sizeof(float16_t),
+                        buf.data() + sizeof(TreeNodeHeader) +
+                            static_cast<uint64_t>(child_slot) * cesize +
+                            sizeof(ChildEntry) + dim * sizeof(float16_t),
+                        summary_size);
+        }
     }
 
     auto* new_nh = reinterpret_cast<TreeNodeHeader*>(nb.data());
@@ -872,6 +887,100 @@ void IVFTreeIndex::update_internal_child_(PageId node_page, uint32_t node_pages,
     nh->header_crc = header_crc(nh, offsetof(TreeNodeHeader, header_crc));
 
     file_.write_pages(node_page, node_pages, buf.data());
+}
+
+// ===========================================================================
+// widen_ancestor_summaries_: keep ancestor pruning structures as fresh as
+// the data they govern (format v2 freshness contract).
+//
+// After merging the inserted rows' summary delta into the LEAF, walk the
+// root→leaf path and merge the same delta into each ancestor's child-entry
+// summary slot. Fixed-size slot, monotone OR-widen (min/max widen, bloom
+// OR) → safe in-place rewrite; the node header (and its CRC) is untouched.
+// commit_mutable_ → remap_() refreshes the mmap afterwards, so searches in
+// the same session see the widened ancestors.
+//
+// Soundness note: widening ancestors WITHOUT the membership-aware estimator
+// (numeric blooms) is a regression — it converts the safe 0-estimate
+// (→ exhaustive fallback, correct) into a confident range-overlap estimate
+// (→ routed path that prunes away the inserted rows). The two must ride
+// together (docs/filter-summary-freshness-design.md §2).
+// ===========================================================================
+
+void IVFTreeIndex::widen_ancestor_summaries_(
+    uint32_t leaf_id, const std::vector<uint8_t>& add) {
+    const uint16_t dim = manifest_.dim;
+    const uint32_t summary_size = manifest_.summary_size;
+    if (summary_size == 0) return;
+    if (add.size() != summary_size) {
+        throw Error(ErrorCode::CorruptIndex,
+            "widen_ancestor_summaries_: summary delta size " +
+            std::to_string(add.size()) + " != manifest summary_size " +
+            std::to_string(summary_size) + " — index is inconsistent, " +
+            "rebuild it");
+    }
+    const uint32_t cesize = child_entry_size(dim, summary_size);
+
+    // Walk root→leaf via the FILE, not mmap_base_: splits earlier in the
+    // same insert_batch may have relocated nodes (and truncated/rewritten
+    // the file); the mmap is stale past the original EOF and old pages may
+    // have been freed and rewritten. Same discipline as add_child_to_parent_.
+    struct Step { PageId page; uint32_t pages; uint32_t slot; };
+    std::vector<Step> path;
+    std::vector<std::vector<uint8_t>> bufs;  // one node buffer per depth (≤3)
+
+    // Depth-first descent recording the ancestor chain. Returns true when
+    // a child entry for leaf_id was found under `page`; the caller's `path`
+    // then holds every (node, slot) step from the leaf's parent up to the
+    // root, and `bufs` holds each step's node contents (deepest last).
+    auto descend = [&](auto&& self, PageId page, uint32_t pages) -> bool {
+        bufs.emplace_back();
+        std::vector<uint8_t>& buf = bufs.back();
+        buf.resize(static_cast<size_t>(pages) * kPageSize);
+        file_.read_pages(page, pages, buf.data());
+        const auto* nh = reinterpret_cast<const TreeNodeHeader*>(buf.data());
+        const uint8_t* p = buf.data() + sizeof(TreeNodeHeader);
+        for (uint32_t j = 0; j < nh->n_children; ++j, p += cesize) {
+            const auto* ce = reinterpret_cast<const ChildEntry*>(p);
+            if (ce->child_page == kInvalidPage) continue;
+            if (ce->is_leaf) {
+                if (ce->child_page == leaf_id) {
+                    path.push_back({page, pages, j});
+                    return true;
+                }
+            } else if (self(self, ce->child_page,
+                            static_cast<uint32_t>(ce->child_pages))) {
+                path.push_back({page, pages, j});
+                return true;
+            }
+        }
+        bufs.pop_back();  // dead-end branch: discard its buffer
+        return false;
+    };
+
+    if (!descend(descend, superblock_.root_node_page(),
+                 superblock_.root_node_pages())) {
+        // Unreachable leaf = structural corruption, not a freshness issue.
+        throw Error(ErrorCode::CorruptIndex,
+            "widen_ancestor_summaries_: leaf " + std::to_string(leaf_id) +
+            " is unreachable from the root — index is corrupt, run fsck " +
+            "and rebuild");
+    }
+
+    // Read-modify-write each ancestor's summary slot. The merge is monotone
+    // (bits only set, ranges only widen), so node relocation never happens
+    // and the header CRC — which covers the header only — stays valid.
+    const uint32_t summary_off = sizeof(ChildEntry) + dim * sizeof(float16_t);
+    for (size_t i = 0; i < path.size(); ++i) {
+        // path is leaf-most first; bufs[0] is the root's buffer.
+        const Step& st = path[path.size() - 1 - i];
+        std::vector<uint8_t>& buf = bufs[i];
+        uint8_t* summary = buf.data() + sizeof(TreeNodeHeader) +
+                           static_cast<uint64_t>(st.slot) * cesize +
+                           summary_off;
+        merge_filter_summary(summary, add.data(), summary_size);
+        file_.write_pages(st.page, st.pages, buf.data());
+    }
 }
 
 // ===========================================================================
@@ -1258,6 +1367,13 @@ void IVFTreeIndex::insert_batch(const std::vector<InsertPoint>& points) {
                                  manifest_.schema,
                                  static_cast<uint32_t>(indices.size()), new_cols);
             merge_filter_summary(summary, new_summary.data(), summary_size);
+
+            // Freshness contract (format v2): every structure used to PRUNE
+            // must be no older than the data it governs. The leaf merge
+            // above is half the update — without widening the ancestors,
+            // stale-narrow child entries under-propose and the routed path
+            // silently drops exactly these rows.
+            widen_ancestor_summaries_(leaf_id, new_summary);
         }
 
         write_leaf_(leaf_id, nb, new_npg, alloc);

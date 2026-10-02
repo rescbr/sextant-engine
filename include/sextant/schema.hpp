@@ -107,9 +107,11 @@ struct Schema {
     /// Schema-determined summary size (same for ALL leaves in the index).
     /// Computed at build time from the column types. 0 when columns empty.
     ///
-    /// Summary layout (plan §3.4):
+    /// Summary layout (plan §3.4, format v2 adds numeric blooms):
     ///   [n_numeric:u8]
     ///   [n_numeric × (col_id:u8 + min:8B + max:8B)]   — 17B per numeric column
+    ///   [n_numeric_bloom:u8]                           — v2 NEW
+    ///   [n_numeric_bloom × (col_id:u8 + n_bits:u16 + bloom_bytes)]
     ///   [n_string_bloom:u8]
     ///   [n_string_bloom × (col_id:u8 + n_bits:u16 + bloom_bytes)]
     ///   [n_set_bloom:u8]
@@ -139,9 +141,13 @@ struct Schema {
 
         const uint32_t bloom_bytes = bloom_max_bytes(bloom_threshold);
 
-        // 3 count bytes (n_numeric, n_string_bloom, n_set_bloom).
-        uint32_t size = 3;
+        // 4 count bytes (n_numeric, n_numeric_bloom, n_string_bloom,
+        // n_set_bloom).
+        uint32_t size = 4;
         size += n_numeric * (1u + 8u + 8u);  // col_id + min + max
+        // Each numeric column: a bloom slot (col_id + n_bits + bloom_bytes);
+        // high-cardinality columns store n_bits = 0 (v2).
+        size += n_numeric * (1u + 2u + bloom_bytes);
         // Each string/set column: col_id (1) + n_bits (2) + bloom_bytes.
         size += n_string_bloom * (1u + 2u + bloom_bytes);
         return size;

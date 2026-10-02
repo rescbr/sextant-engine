@@ -460,6 +460,17 @@ bool summary_may_match(const uint8_t* summary, uint32_t summary_size,
         num_ranges[col_id] = {mn, mx, true};
     }
 
+    // --- Parse numeric bloom section (v2; skipped here: numeric blooms feed
+    // the selectivity estimator, not pruning — Float Eq values promote to
+    // double at the caller, and a promotion mismatch must not become a
+    // false prune. Range pruning below stays the numeric pruning signal.) ---
+    const uint8_t n_num_bloom = *p++;
+    const uint32_t num_bloom_alloc = Schema::bloom_max_bytes(kBloomThreshold);
+    for (uint8_t i = 0; i < n_num_bloom; ++i) {
+        p += 1 + 2;               // col_id + n_bits
+        p += num_bloom_alloc;     // bloom bytes
+    }
+
     // --- Parse string bloom section ---
     struct BloomEntry { uint16_t n_bits; const uint8_t* bloom; };
     BloomEntry str_blooms[256] = {};

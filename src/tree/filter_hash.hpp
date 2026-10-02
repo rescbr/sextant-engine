@@ -29,6 +29,11 @@ namespace sextant {
 /// be constant and non-zero.
 inline constexpr uint64_t kFilterHashSeed = 0x5E784A6E5Full;
 
+/// Distinct-value threshold for bloom inclusion in filter summaries
+/// (architecture plan §3.4). Lives here (not filter_column_write.hpp) so
+/// the read path can size summary parsing without pulling the write header.
+inline constexpr uint32_t kBloomThreshold = 150;
+
 /// Compute a deterministic 32-bit hash of a byte buffer.
 /// Uses rapidhash with the fixed seed, truncates to uint32_t.
 inline uint32_t filter_hash(const void* data, size_t len) {
@@ -41,6 +46,15 @@ inline uint32_t filter_hash(const void* data, size_t len) {
 /// Compute a deterministic 32-bit hash of a string_view.
 inline uint32_t filter_hash(std::string_view sv) {
     return filter_hash(sv.data(), sv.size());
+}
+
+/// Hash a numeric value for the numeric bloom section of filter summaries
+/// (format v2). The 8-byte little-endian double representation is hashed —
+/// exactly the double produced by detail::read_numeric (int32/int64 exact;
+/// float via its double promotion). Predicates hash the same promotion of
+/// pred.value, so build-time and search-time hashes agree by construction.
+inline uint32_t filter_hash_numeric(double v) {
+    return filter_hash(&v, sizeof(v));
 }
 
 /// Bloom filter bit-probe indices for a given hash.

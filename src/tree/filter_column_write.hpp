@@ -28,7 +28,7 @@
 namespace sextant::tree {
 
 /// Distinct-value threshold for bloom inclusion (architecture plan §3.4).
-inline constexpr uint32_t kBloomThreshold = 150;
+/// Defined in filter_hash.hpp (kBloomThreshold) so the read path shares it.
 // kBloomK is defined in filter_hash.hpp (shared by write + read paths).
 
 /// Round a byte offset up to 4-byte alignment. Used between filter columns
@@ -280,6 +280,22 @@ inline std::vector<uint32_t> distinct_hashes_string(const ColumnData& col,
     return out;
 }
 
+/// Collect distinct hash values in a numeric column (format v2 numeric
+/// blooms). Hashes the 8-byte double produced by read_numeric — the same
+/// representation predicates promote to, so probe hashes always agree.
+inline std::vector<uint32_t> distinct_hashes_numeric(const ColumnData& col,
+                                                      uint32_t count) {
+    std::unordered_set<uint32_t> seen;
+    seen.reserve(count);
+    std::vector<uint32_t> out;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (i < col.null_mask.size() && col.null_mask[i]) continue;  // NULL
+        const uint32_t h = filter_hash_numeric(read_numeric(col, i));
+        if (seen.insert(h).second) out.push_back(h);
+    }
+    return out;
+}
+
 /// Collect distinct hash values in a set column (across all rows + elements).
 inline std::vector<uint32_t> distinct_hashes_set(const ColumnData& col,
                                                  uint32_t count) {
@@ -306,17 +322,42 @@ inline std::vector<uint32_t> distinct_hashes_set(const ColumnData& col,
 
 }  // namespace detail
 
+/// Bloom bit count for a distinct-value count, targeting a 1% designed FP
+/// rate: n_bits = ceil(distinct × -ln(0.01) / ln(2)²), rounded up to a byte
+/// multiple and capped at the allocated budget (bloom_alloc × 8 bits).
+/// Shared by the numeric / string / set sections so they size identically.
+inline uint32_t bloom_bits_for(size_t distinct, uint32_t bloom_alloc) {
+    constexpr double kLn2 = 0.6931471805599453;
+    constexpr double kNegLn001 = 4.605170185988091;
+    double raw_bits = static_cast<double>(distinct) * kNegLn001 /
+                      (kLn2 * kLn2);
+    uint32_t n_bits = static_cast<uint32_t>(std::ceil(raw_bits));
+    n_bits = (n_bits + 7u) & ~7u;
+    const uint32_t max_bits = bloom_alloc * 8u;
+    if (n_bits > max_bits) n_bits = max_bits;
+    if (n_bits == 0) n_bits = 8;  // need at least 1 byte
+    return n_bits;
+}
+
 /// Write the filter summary into `buf` (must be summary_size bytes, already
 /// zeroed). Computes min/max for numeric columns, blooms for string/set
 /// columns (if distinct ≤ kBloomThreshold).
 ///
-/// Summary layout (plan §3.4):
+/// Summary layout (plan §3.4, format v2 adds the numeric-bloom section):
 ///   [n_numeric:u8]
 ///   [n_numeric × (col_id:u8, min:8B as double, max:8B as double)]
+///   [n_numeric_bloom:u8]                              (v2 NEW)
+///   [n_numeric_bloom × (col_id:u8, n_bits:u16, bloom)] (v2 NEW — same shape
+///                                                      as string blooms)
 ///   [n_string_bloom:u8]
 ///   [n_string_bloom × (col_id:u8, n_bits:u16, bloom:bloom_max_bytes)]
 ///   [n_set_bloom:u8]
 ///   [n_set_bloom × (col_id:u8, n_bits:u16, bloom:bloom_max_bytes)]
+///
+/// Every numeric column gets a numeric-bloom SLOT (fixed stride), gated on
+/// distinct ≤ kBloomThreshold exactly like strings: a high-cardinality column
+/// stores n_bits=0 (no bloom → range-only estimation/pruning, no worse than
+/// the pre-v2 behavior).
 ///
 /// Numeric min/max are stored as 8-byte double for all numeric types
 /// (int32/int64/float). This keeps the layout uniform and simple; the search
@@ -357,6 +398,44 @@ inline void write_filter_summary(uint8_t* buf, uint32_t summary_size,
     }
     *n_numeric_ptr = n_numeric;
 
+    // --- Numeric bloom section (v2) ---
+    // Eq rarity is 0-D membership information that min/max cannot encode
+    // (docs/filter-summary-freshness-design.md §2). Blooms are OR-mergeable,
+    // so insert-time widening stays a single merge_filter_summary call.
+    uint8_t* n_num_bloom_ptr = p;
+    *n_num_bloom_ptr = 0;
+    p += 1;
+    uint8_t n_num_bloom = 0;
+    for (uint32_t c = 0; c < schema.columns.size(); ++c) {
+        const auto& col = schema.columns[c];
+        if (col.type != ColumnType::Int32 && col.type != ColumnType::Int64 &&
+            col.type != ColumnType::Float)
+            continue;
+        *p = static_cast<uint8_t>(c);  // col_id
+        p += 1;
+        const auto distinct = detail::distinct_hashes_numeric(filter_cols[c], count);
+        if (!distinct.empty() && distinct.size() <= kBloomThreshold) {
+            const uint32_t n_bits = bloom_bits_for(distinct.size(), bloom_alloc);
+            std::memcpy(p, &n_bits, 2); p += 2;
+            uint8_t* bloom = p;
+            for (uint32_t h : distinct) {
+                const BloomProbe bp = bloom_probe(h);
+                for (uint32_t k = 0; k < kBloomK; ++k) {
+                    const uint32_t bit = bloom_bit(bp, k, n_bits);
+                    bloom[bit / 8u] |= (1u << (bit % 8u));
+                }
+            }
+            p += bloom_alloc;
+        } else {
+            // distinct > threshold (or empty): n_bits = 0, bytes zeroed.
+            const uint16_t zero = 0;
+            std::memcpy(p, &zero, 2); p += 2;
+            p += bloom_alloc;
+        }
+        ++n_num_bloom;
+    }
+    *n_num_bloom_ptr = n_num_bloom;
+
     // --- String bloom section ---
     uint8_t* n_string_ptr = p;
     *n_string_ptr = 0;
@@ -369,19 +448,9 @@ inline void write_filter_summary(uint8_t* buf, uint32_t summary_size,
         p += 1;
         const auto distinct = detail::distinct_hashes_string(filter_cols[c], count);
         if (!distinct.empty() && distinct.size() <= kBloomThreshold) {
-            // n_bits = ceil(-distinct × ln(0.01) / ln(2)²), rounded up to the
-            // allocated byte budget (bloom_alloc × 8). The allocated space is
-            // fixed; the bloom uses up to that many bits.
-            constexpr double kLn2 = 0.6931471805599453;
-            constexpr double kNegLn001 = 4.605170185988091;
-            double raw_bits = static_cast<double>(distinct.size()) * kNegLn001 /
-                              (kLn2 * kLn2);
-            uint32_t n_bits = static_cast<uint32_t>(std::ceil(raw_bits));
-            // Round up to a multiple of 8 (byte-aligned) and cap at allocated.
-            n_bits = (n_bits + 7u) & ~7u;
-            const uint32_t max_bits = bloom_alloc * 8u;
-            if (n_bits > max_bits) n_bits = max_bits;
-            if (n_bits == 0) n_bits = 8;  // need at least 1 byte
+            // n_bits targets a 1% FP rate within the fixed allocated budget
+            // (bloom_alloc × 8 bits) — see bloom_bits_for.
+            const uint32_t n_bits = bloom_bits_for(distinct.size(), bloom_alloc);
             std::memcpy(p, &n_bits, 2); p += 2;
             uint8_t* bloom = p;
             // bloom bytes = n_bits / 8 (≤ bloom_alloc); rest stays zero.
@@ -415,15 +484,7 @@ inline void write_filter_summary(uint8_t* buf, uint32_t summary_size,
         p += 1;
         const auto distinct = detail::distinct_hashes_set(filter_cols[c], count);
         if (!distinct.empty() && distinct.size() <= kBloomThreshold) {
-            constexpr double kLn2 = 0.6931471805599453;
-            constexpr double kNegLn001 = 4.605170185988091;
-            double raw_bits = static_cast<double>(distinct.size()) * kNegLn001 /
-                              (kLn2 * kLn2);
-            uint32_t n_bits = static_cast<uint32_t>(std::ceil(raw_bits));
-            n_bits = (n_bits + 7u) & ~7u;
-            const uint32_t max_bits = bloom_alloc * 8u;
-            if (n_bits > max_bits) n_bits = max_bits;
-            if (n_bits == 0) n_bits = 8;
+            const uint32_t n_bits = bloom_bits_for(distinct.size(), bloom_alloc);
             std::memcpy(p, &n_bits, 2); p += 2;
             uint8_t* bloom = p;
             for (uint32_t h : distinct) {
@@ -500,13 +561,47 @@ inline void merge_filter_summary(uint8_t* dst, const uint8_t* src,
     }
     // sp already points past the numeric section (advanced per entry? no —
     // s_scan is a local; sp itself was only advanced past the count byte).
-    // Advance sp past the numeric section to the n_string_bloom count byte.
+    // Advance sp past the numeric section to the n_numeric_bloom count byte.
     sp = src + 1 + static_cast<size_t>(s_n_numeric) * 17;
-    // dp is at dst + 1 + d_n_numeric * 17 — the n_string_bloom byte.
+    // dp is at dst + 1 + d_n_numeric * 17 — the n_numeric_bloom byte.
+
+    // --- Numeric bloom section (v2) ---
+    {
+        uint8_t s_n = *sp++;
+        uint8_t d_n = *dp;
+        ++dp;  // skip n_numeric_bloom byte (same schema → same count)
+        for (uint8_t i = 0; i < d_n; ++i) {
+            const uint8_t d_col = dp[0];
+            uint16_t d_nbits;
+            std::memcpy(&d_nbits, dp + 1, 2);
+
+            const uint8_t* s_scan = sp;
+            for (uint8_t j = 0; j < s_n; ++j) {
+                if (s_scan[0] == d_col) {
+                    uint16_t s_nbits;
+                    std::memcpy(&s_nbits, s_scan + 1, 2);
+                    // Widen: max n_bits, OR the bits. Bits beyond either
+                    // side's n_bits are zero, so a full-budget OR is safe.
+                    uint16_t merged_nbits = std::max(d_nbits, s_nbits);
+                    std::memcpy(dp + 1, &merged_nbits, 2);
+                    for (uint32_t b = 0; b < bloom_alloc; ++b)
+                        dp[3 + b] |= s_scan[3 + b];
+                    break;
+                }
+                s_scan += 3 + bloom_alloc;
+            }
+            dp += 3 + bloom_alloc;
+        }
+        // Advance sp past the numeric bloom section.
+        sp = src + 1 + static_cast<size_t>(s_n_numeric) * 17
+             + 1 + static_cast<size_t>(s_n) * (3 + bloom_alloc);
+    }
 
     // --- String bloom section ---
     {
-        uint8_t s_n = *sp++;
+        uint8_t s_n = *sp++;         // n_string_bloom
+        uint8_t s_n_num_bloom =      // n_numeric_bloom (for sp fixup below)
+            src[1 + static_cast<size_t>(s_n_numeric) * 17];
         uint8_t d_n = *dp;
         ++dp;  // skip n_string_bloom byte (keep d_n; both are same schema)
         for (uint8_t i = 0; i < d_n; ++i) {
@@ -536,8 +631,9 @@ inline void merge_filter_summary(uint8_t* dst, const uint8_t* src,
             }
             dp += 3 + bloom_alloc;
         }
-        // Advance sp past string section.
+        // Advance sp past string section (numeric + numeric-bloom + string).
         sp = src + 1 + static_cast<size_t>(s_n_numeric) * 17
+             + 1 + static_cast<size_t>(s_n_num_bloom) * (3 + bloom_alloc)
              + 1 + static_cast<size_t>(s_n) * (3 + bloom_alloc);
     }
 
@@ -603,8 +699,21 @@ inline void init_empty_summary(uint8_t* buf, uint32_t summary_size,
     uint8_t n_string = 0;
     for (const auto& col : schema.columns)
         if (col.type == ColumnType::String) ++n_string;
-    *p++ = n_string;
+    // Numeric blooms (v2): same slot shape, zeroed (identity for OR).
     const uint32_t bloom_alloc = Schema::bloom_max_bytes(kBloomThreshold);
+    uint8_t n_num_bloom = n_numeric;
+    *p++ = n_num_bloom;
+    for (uint32_t c = 0; c < schema.columns.size(); ++c) {
+        if (schema.columns[c].type != ColumnType::Int32 &&
+            schema.columns[c].type != ColumnType::Int64 &&
+            schema.columns[c].type != ColumnType::Float)
+            continue;
+        *p++ = static_cast<uint8_t>(c);
+        uint16_t zero = 0;
+        std::memcpy(p, &zero, 2); p += 2;
+        p += bloom_alloc;  // zeroed by memset
+    }
+    *p++ = n_string;
     for (uint32_t c = 0; c < schema.columns.size(); ++c) {
         if (schema.columns[c].type != ColumnType::String) continue;
         *p++ = static_cast<uint8_t>(c);  // col_id

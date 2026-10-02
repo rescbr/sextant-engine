@@ -30,10 +30,13 @@ release, ~15 min ASAN under perturbation.
 
 ## On-disk format contract
 
-The tree manifest format is **v1** (`kManifestFormatVersion` in
-`src/tree/tree_manifest.cpp`). Parsing accepts only v1 and fails loudly
-on anything else — there is no legacy support, by doctrine. If you change
-the manifest or any on-disk layout, bump the version and expect every
+The tree manifest format is **v2** (`kManifestFormatVersion` in
+`src/tree/tree_manifest.cpp`). Parsing accepts only v2 and fails loudly
+on anything else — there is no legacy support, by doctrine. v2 added the
+numeric-bloom section to filter summaries
+(`docs/filter-summary-freshness-design.md`), growing `summary_size()` and
+every extent that embeds summaries. If you change the manifest or any
+on-disk layout, bump the version and expect every
 existing tree (including the DuckDB extension's committed fixture
 `test/data/small.tree` in sextant-duckdb) to require a rebuild.
 
