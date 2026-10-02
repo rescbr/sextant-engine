@@ -443,8 +443,26 @@ inline float estimate_numeric_selectivity(
     }
 
     const bool membership = (pred.op == PredicateOp::Eq);
+    // Hash the predicate value in the COLUMN'S DOMAIN — exactly the
+    // rounding eval_predicate applies (typed_compare): Float narrows the
+    // double to float, integers round-half-away-from-zero. The build side
+    // hashes the promotion of the stored value, so hashing the RAW
+    // pred.value would disagree for any non-representable literal
+    // (Float 0.1 vs stored 0.1f; Int column queried with 2025.4) and the
+    // bloom would systematically miss rows eval says match.
+    double hash_domain = pred.value;
+    if (membership) {
+        const ColumnType ct =
+            col_idx < schema.columns.size() ? schema.columns[col_idx].type
+                                            : ColumnType::Float;
+        if (ct == ColumnType::Float) {
+            hash_domain = static_cast<double>(static_cast<float>(pred.value));
+        } else if (ct == ColumnType::Int32 || ct == ColumnType::Int64) {
+            hash_domain = static_cast<double>(std::llround(pred.value));
+        }
+    }
     const uint32_t probe_hash = membership
-        ? filter_hash_numeric(pred.value) : 0;
+        ? filter_hash_numeric(hash_domain) : 0;
 
     // Count root children whose summary says they CAN contain a match.
     uint32_t matching = 0;

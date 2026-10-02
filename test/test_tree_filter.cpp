@@ -2081,14 +2081,21 @@ TEST(TreeFilterColumns, NumericBloomEstimatorParityAndAbsentFloor) {
     Schema schema;
     schema.columns.push_back({"code", ColumnType::Int32});
     schema.columns.push_back({"category", ColumnType::String});
+    schema.columns.push_back({"score", ColumnType::Float});
 
-    std::vector<ColumnData> filter_data(2);
+    std::vector<ColumnData> filter_data(3);
     filter_data[0].type = ColumnType::Int32;
     filter_data[1].type = ColumnType::String;
+    filter_data[2].type = ColumnType::Float;
     filter_data[0].fixed_data.resize(n * 4);
+    filter_data[2].fixed_data.resize(n * 4);
     for (uint64_t i = 0; i < n; ++i) {
         const int32_t code = 100 + static_cast<int32_t>(i % 20);
         std::memcpy(&filter_data[0].fixed_data[i * 4], &code, 4);
+        // 0.1-steps: NOT exactly representable — the domain-rounding
+        // regression case (pred literal double 0.7 vs stored float).
+        const float score = 0.1f * static_cast<float>(i % 20);
+        std::memcpy(&filter_data[2].fixed_data[i * 4], &score, 4);
         std::string cat = "cat_" + std::to_string(i % 10);
         filter_data[1].str_offsets.push_back(
             static_cast<uint32_t>(filter_data[1].str_data.size()));
@@ -2135,13 +2142,15 @@ TEST(TreeFilterColumns, NumericBloomEstimatorParityAndAbsentFloor) {
     // so this is a faithful presence oracle. NB: the root summary equals the
     // OR of leaf summaries (merge algebra), so the estimator's raw hit count
     // matches this exactly; the FP correction then subtracts ≤ fpr·n_root.
-    auto subtree_contains = [&](uint32_t root_child, uint32_t hash) -> bool {
+    auto subtree_contains = [&](uint32_t root_child, uint32_t hash,
+                                uint32_t col_idx) -> bool {
         const uint8_t* rp = root_buf.data() + sizeof(TreeNodeHeader)
                             + static_cast<uint64_t>(root_child) * cesize;
         const auto* rce = reinterpret_cast<const ChildEntry*>(rp);
         if (rce->is_leaf || rce->child_page == kInvalidPage) {
             uint16_t nb = 0;
-            const uint8_t* b = find_numeric_bloom(rp + summary_off, ssz, 0, &nb);
+            const uint8_t* b = find_numeric_bloom(rp + summary_off, ssz,
+                                                  col_idx, &nb);
             return b && bloom_check(b, nb, hash);
         }
         std::vector<uint8_t> node_buf(
@@ -2155,7 +2164,8 @@ TEST(TreeFilterColumns, NumericBloomEstimatorParityAndAbsentFloor) {
             const auto* lce = reinterpret_cast<const ChildEntry*>(cp);
             if (lce->child_page == kInvalidPage) continue;
             uint16_t nb = 0;
-            const uint8_t* b = find_numeric_bloom(cp + summary_off, ssz, 0, &nb);
+            const uint8_t* b = find_numeric_bloom(cp + summary_off, ssz,
+                                                  col_idx, &nb);
             if (b && bloom_check(b, nb, hash)) return true;
         }
         return false;
@@ -2174,7 +2184,8 @@ TEST(TreeFilterColumns, NumericBloomEstimatorParityAndAbsentFloor) {
 
         uint32_t truth_hits = 0;
         for (uint32_t c = 0; c < rh->n_children; ++c)
-            if (subtree_contains(c, filter_hash_numeric(static_cast<double>(v))))
+            if (subtree_contains(c, filter_hash_numeric(static_cast<double>(v)),
+                                 /*col_idx=*/0))
                 ++truth_hits;
         const float truth = static_cast<float>(truth_hits) /
                             static_cast<float>(rh->n_children);
@@ -2189,6 +2200,49 @@ TEST(TreeFilterColumns, NumericBloomEstimatorParityAndAbsentFloor) {
                                       << " under truth " << truth;
         EXPECT_LE(est, truth + 0.03f) << "value " << v << ": est " << est
                                       << " over truth " << truth;
+    }
+
+    // Domain rounding: the predicate literal must be hashed through the
+    // SAME rounding eval_predicate applies, or the bloom systematically
+    // misses rows eval says match. Int column queried with 110.6 → llround
+    // → 111; Float column queried with the double 0.7 → float(0.7).
+    {
+        Predicate pred;
+        pred.column = "code";
+        pred.op = PredicateOp::Eq;
+        pred.value = 110.6;
+        uint32_t truth_hits = 0;
+        for (uint32_t c = 0; c < rh->n_children; ++c)
+            if (subtree_contains(c, filter_hash_numeric(111.0), /*col_idx=*/0))
+                ++truth_hits;
+        const float truth = static_cast<float>(truth_hits) /
+                            static_cast<float>(rh->n_children);
+        ASSERT_GT(truth, 0.0f);
+        const float est = estimate_numeric_selectivity(
+            root_summaries.data(), static_cast<uint32_t>(rh->n_children),
+            ssz, schema, pred, /*col_idx=*/0);
+        EXPECT_NEAR(est, truth, 0.03f)
+            << "int literal 110.6 must hash as llround(110.6)=111";
+    }
+    {
+        Predicate pred;
+        pred.column = "score";
+        pred.op = PredicateOp::Eq;
+        pred.value = 0.7;  // double literal; stored rows hold float(0.7)
+        const uint32_t domain_hash = filter_hash_numeric(
+            static_cast<double>(static_cast<float>(0.7)));
+        uint32_t truth_hits = 0;
+        for (uint32_t c = 0; c < rh->n_children; ++c)
+            if (subtree_contains(c, domain_hash, /*col_idx=*/2))
+                ++truth_hits;
+        const float truth = static_cast<float>(truth_hits) /
+                            static_cast<float>(rh->n_children);
+        ASSERT_GT(truth, 0.0f) << "float 0.7 vanished from the tree";
+        const float est = estimate_numeric_selectivity(
+            root_summaries.data(), static_cast<uint32_t>(rh->n_children),
+            ssz, schema, pred, /*col_idx=*/2);
+        EXPECT_NEAR(est, truth, 0.03f)
+            << "float literal 0.7 must hash as double(float(0.7))";
     }
 
     // Absent value on a large fanout: MUST stay below the 1% fallback

@@ -1,6 +1,7 @@
 # Filter Summary Freshness — closing the stale-ancestor correctness hole
 
-Status: PROPOSED (design; not yet implemented)
+Status: IMPLEMENTED (engine commit ab5853b + follow-up domain-rounding fix;
+2026-10-01). As-built deviations recorded in §9.
 Date: 2026-10-01
 Depends on: behavioral dedup/order fixes landed 2026-10-01 (see
 `src/tree/ivf_tree_search.cpp` git history, same day); supersedes the
@@ -201,6 +202,36 @@ range to bloom.
    membership estimator + tests. Must land before format freeze.
 3. After engine release: retire `sextant-python`'s
    `_dedup_sort_truncate` + `k+64` over-fetch workaround.
+
+## 9. As-built deviations and follow-ups (2026-10-01, commit ab5853b)
+
+- **Numeric blooms are used for ESTIMATION only, not `summary_may_match`
+  pruning.** Pruning still uses min/max ranges (sound on fresh ancestors,
+  less precise than blooms). Enabling bloom pruning is now safe and is a
+  follow-up: it requires hashing the predicate through eval's domain
+  rounding (landed in the follow-up fix) so blooms can never false-prune
+  relative to `typed_compare`.
+- **Domain rounding (follow-up fix, same day)**: the predicate literal is
+  hashed in the column's domain — Float via `float(pred.value)`, integers
+  via `llround(pred.value)`, matching `typed_compare` exactly. Hashing the
+  raw double missed rows eval matches (Float 0.1 vs stored 0.1f).
+- **`add_child_to_parent_` bonus fix**: split siblings' child entries now
+  inherit the pre-split summary (were zeroed → numeric [0,0] range →
+  false-prune risk).
+- **Torn-write caveat**: `widen_ancestor_summaries_` rewrites ancestor
+  node pages in place before `commit_mutable_`; a crash mid-batch leaves
+  ancestors no narrower than the pre-batch state (over-proposal = safe),
+  but a torn multi-page node write corrupts a summary undetectably (headers
+  only carry header CRCs). Consistent with the tree engine's existing
+  no-ACID mutation posture; segment v3's journal removes the window.
+- **Space cost**: every numeric column's summary slot grows by a full
+  bloom budget (~183 B at threshold 150) even when the column turns out
+  high-cardinality (slot stored, n_bits=0). Leaf headers and node child
+  entries all pay it. Needs a measured cold-bytes delta on a
+  numeric-filtered corpus (geocoder) per BENCHMARK_RULES; possible layout
+  refinement: gate the slot on cardinality mode known at build time.
+- **FP constant**: `kBloomDesignedFpr = 0.0194` — bits sized for 1% at
+  optimal k, probed with k=3.
 
 Translation to the segmented storage design lives in the workspace-root
 `docs/filter-summary-freshness-segment-translation.md`.
