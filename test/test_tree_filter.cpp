@@ -1280,6 +1280,122 @@ TEST(GeoPredicate, SummaryMayMatchGeoBox) {
                                     {east}, {0}, {1}));
 }
 
+TEST(NumericBloomPruning, SummaryMayMatchMembershipAndDomainRounding) {
+    // Real v2 summary through write_filter_summary: code (Int32) holds
+    // {1, 3}, score (Float) holds {0.1f}. Range [1,3] covers 2, but 2 is
+    // absent from the bloom — the membership prune that range pruning
+    // could never make. The Float case is the domain-rounding regression:
+    // the double literal 0.1 must hash as double(float(0.1)) and match.
+    Schema schema;
+    schema.columns.push_back({"code", ColumnType::Int32});
+    schema.columns.push_back({"score", ColumnType::Float});
+
+    std::vector<ColumnData> cols(2);
+    cols[0].type = ColumnType::Int32;
+    cols[1].type = ColumnType::Float;
+    const int32_t codes[] = {1, 3};
+    cols[0].fixed_data.resize(2 * 4);
+    std::memcpy(cols[0].fixed_data.data(), codes, 2 * 4);
+    const float scores[] = {0.1f, 0.1f};
+    cols[1].fixed_data.resize(2 * 4);
+    std::memcpy(cols[1].fixed_data.data(), scores, 2 * 4);
+
+    const uint32_t ssz = schema.summary_size();
+    std::vector<uint8_t> sum(ssz, 0);
+    write_filter_summary(sum.data(), ssz, schema, 2, cols);
+
+    auto may_match = [&](Predicate p, uint32_t col_idx) {
+        return summary_may_match(sum.data(), ssz, schema, {p}, {col_idx});
+    };
+
+    // Bloom membership (the new prune): 2 is inside [1,3] but absent.
+    Predicate eq2;
+    eq2.column = "code"; eq2.op = PredicateOp::Eq; eq2.value = 2.0;
+    EXPECT_FALSE(may_match(eq2, 0)) << "absent-but-in-range value not pruned";
+
+    // Present values survive.
+    Predicate eq1;
+    eq1.column = "code"; eq1.op = PredicateOp::Eq; eq1.value = 1.0;
+    EXPECT_TRUE(may_match(eq1, 0));
+    Predicate eq3;
+    eq3.column = "code"; eq3.op = PredicateOp::Eq; eq3.value = 3.0;
+    EXPECT_TRUE(may_match(eq3, 0));
+
+    // Int literal rounds through llround BEFORE hashing: 1.6 → 2 → absent.
+    Predicate eq16;
+    eq16.column = "code"; eq16.op = PredicateOp::Eq; eq16.value = 1.6;
+    EXPECT_FALSE(may_match(eq16, 0));
+    Predicate eq26;
+    eq26.column = "code"; eq26.op = PredicateOp::Eq; eq26.value = 2.6;
+    EXPECT_TRUE(may_match(eq26, 0)) << "llround(2.6)=3 is present";
+
+    // Float domain rounding: double 0.1 == stored float(0.1) under eval
+    // (typed_compare narrows the literal); must NOT prune. A raw-double
+    // hash (double(0.1) != double(0.1f)) false-prunes exactly here.
+    Predicate eqf;
+    eqf.column = "score"; eqf.op = PredicateOp::Eq; eqf.value = 0.1;
+    EXPECT_TRUE(may_match(eqf, 1))
+        << "Float literal 0.1 must match stored 0.1f (domain rounding)";
+
+    // Range ops keep their semantics on the promoted min/max.
+    Predicate lt0;
+    lt0.column = "code"; lt0.op = PredicateOp::Lt; lt0.value = 0.0;
+    EXPECT_FALSE(may_match(lt0, 0));
+    Predicate gt5;
+    gt5.column = "code"; gt5.op = PredicateOp::Gt; gt5.value = 5.0;
+    EXPECT_FALSE(may_match(gt5, 0));
+    Predicate between;
+    between.column = "code"; between.op = PredicateOp::Between;
+    between.value = 2.5; between.value2 = 2.8;
+    EXPECT_TRUE(may_match(between, 0)) << "Between overlaps [1,3]";
+}
+
+TEST(NumericBloomPruning, MergeAcrossDistinctCountsKeepsMembership) {
+    // Regression (measured 2026-10-02): merge_filter_summary ORs bloom
+    // bytes and takes max(n_bits) — but bit positions are hash % n_bits.
+    // With n_bits sized to the distinct count (2 values → ~32 bits, a
+    // 1-value insert delta → 16), bits written modulo the small modulus
+    // are garbage under the large one, and the merged bloom silently
+    // LOSES the delta's membership — insert-then-filtered-search
+    // returned zero rows. The fix is a constant modulus (bloom_full_bits)
+    // so every merge is a pure byte-OR. This test pins that invariant:
+    // whatever distinct counts the two sides had, the merge must keep
+    // every member and still exclude absent-but-in-range values.
+    Schema schema;
+    schema.columns.push_back({"code", ColumnType::Int32});
+
+    auto col_of = [&](std::vector<int32_t> vals) {
+        ColumnData c;
+        c.type = ColumnType::Int32;
+        c.fixed_data.resize(vals.size() * 4);
+        std::memcpy(c.fixed_data.data(), vals.data(), vals.size() * 4);
+        return c;
+    };
+
+    const uint32_t ssz = schema.summary_size();
+    std::vector<uint8_t> base(ssz, 0), delta(ssz, 0);
+    write_filter_summary(base.data(), ssz, schema, 2,
+                         {col_of({1, 5})});
+    write_filter_summary(delta.data(), ssz, schema, 1, {col_of({3})});
+
+    // Verify the two sides really had different n_bits pre-fix-world
+    // (both are full-budget now; the guard is the merge result below).
+    merge_filter_summary(base.data(), delta.data(), ssz);
+
+    auto code_may = [&](double v) {
+        Predicate p;
+        p.column = "code"; p.op = PredicateOp::Eq; p.value = v;
+        return summary_may_match(base.data(), ssz, schema, {p}, {0});
+    };
+    // Members from BOTH sides survive the merge.
+    EXPECT_TRUE(code_may(1.0));
+    EXPECT_TRUE(code_may(3.0)) << "delta member lost in merge (modulus bug)";
+    EXPECT_TRUE(code_may(5.0));
+    // Absent-but-in-range (2, 4 inside [1,5]) still prunes.
+    EXPECT_FALSE(code_may(2.0));
+    EXPECT_FALSE(code_may(4.0));
+}
+
 TEST(GeoPredicate, SummaryMayMatchGeoRadius) {
     // Same summary as above: lat [36,39], lng [-124,-120].
     std::vector<uint8_t> sum;

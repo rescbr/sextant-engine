@@ -339,13 +339,35 @@ inline bool bloom_check(const uint8_t* bloom, uint16_t n_bits, uint32_t hash) {
 // Numeric selectivity estimation from root-level summaries (§3.9)
 // ===========================================================================
 
-/// The designed false-positive rate of the summary blooms. Derivation (see
-/// bloom_bits_for in filter_column_write.hpp): the bit budget is sized for a
-/// 1% target at the OPTIMAL k, m/n = -ln(0.01)/ln(2)² ≈ 9.585 bits/element,
-/// but the probe count is fixed at kBloomK = 3. The realized rate is
-/// (1 - e^{-3/9.585})^3 = (1 - e^{-0.3130})^3 = 0.7314^3 ≈ 0.0194. Hardcoded
-/// (std::exp is not constexpr); keep in sync with bloom_bits_for / kBloomK.
+/// The designed false-positive rate UPPER BOUND of the summary blooms.
+/// Since the constant-modulus fix (bloom_full_bits: every bloom uses the
+/// full bit budget), the realized rate is (1 - e^{-k·n/m})^k with m/n ≥
+/// 9.585 bits/element (equality at distinct = kBloomThreshold) and
+/// kBloomK = 3 probes — at most 0.0194, and strictly lower for sparser
+/// blooms. The estimator's FP correction uses this bound, so it can only
+/// over-subtract (conservative toward the exhaustive fallback). Hardcoded
+/// (std::exp is not constexpr); keep in sync with bloom_full_bits /
+/// kBloomK.
 inline constexpr double kBloomDesignedFpr = 0.0194;
+
+/// Round a predicate literal to the column's comparison domain — EXACTLY
+/// the rounding eval_predicate applies via typed_compare (Float narrows
+/// the double to float; integers round half-away-from-zero). Numeric
+/// blooms hash the promotion of the STORED domain value, so both the
+/// estimator and summary_may_match must hash the predicate through this
+/// rounding or the bloom systematically disagrees with eval (measured:
+/// Float 0.1 literal vs stored 0.1f; Int column queried with 2025.4).
+inline double round_numeric_to_domain(ColumnType type, double v) {
+    switch (type) {
+        case ColumnType::Float:
+            return static_cast<double>(static_cast<float>(v));
+        case ColumnType::Int32:
+        case ColumnType::Int64:
+            return static_cast<double>(std::llround(v));
+        default:
+            return v;
+    }
+}
 
 /// Locate the numeric-bloom entry for `col_idx` in a v2 summary.
 /// Returns the entry's bloom pointer and n_bits via out-params; returns
@@ -443,24 +465,14 @@ inline float estimate_numeric_selectivity(
     }
 
     const bool membership = (pred.op == PredicateOp::Eq);
-    // Hash the predicate value in the COLUMN'S DOMAIN — exactly the
-    // rounding eval_predicate applies (typed_compare): Float narrows the
-    // double to float, integers round-half-away-from-zero. The build side
-    // hashes the promotion of the stored value, so hashing the RAW
-    // pred.value would disagree for any non-representable literal
-    // (Float 0.1 vs stored 0.1f; Int column queried with 2025.4) and the
-    // bloom would systematically miss rows eval says match.
-    double hash_domain = pred.value;
-    if (membership) {
-        const ColumnType ct =
-            col_idx < schema.columns.size() ? schema.columns[col_idx].type
-                                            : ColumnType::Float;
-        if (ct == ColumnType::Float) {
-            hash_domain = static_cast<double>(static_cast<float>(pred.value));
-        } else if (ct == ColumnType::Int32 || ct == ColumnType::Int64) {
-            hash_domain = static_cast<double>(std::llround(pred.value));
-        }
-    }
+    // Hash the predicate in the COLUMN'S DOMAIN — see
+    // round_numeric_to_domain (shared with summary_may_match so the
+    // estimator and the pruner can never disagree on rounding).
+    const ColumnType ct =
+        col_idx < schema.columns.size() ? schema.columns[col_idx].type
+                                        : ColumnType::Float;
+    const double hash_domain = membership
+        ? round_numeric_to_domain(ct, pred.value) : pred.value;
     const uint32_t probe_hash = membership
         ? filter_hash_numeric(hash_domain) : 0;
 

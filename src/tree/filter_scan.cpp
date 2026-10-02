@@ -460,19 +460,26 @@ bool summary_may_match(const uint8_t* summary, uint32_t summary_size,
         num_ranges[col_id] = {mn, mx, true};
     }
 
-    // --- Parse numeric bloom section (v2; skipped here: numeric blooms feed
-    // the selectivity estimator, not pruning — Float Eq values promote to
-    // double at the caller, and a promotion mismatch must not become a
-    // false prune. Range pruning below stays the numeric pruning signal.) ---
+    // --- Parse bloom sections (string/set parsers share the entry type) ---
+    struct BloomEntry { uint16_t n_bits; const uint8_t* bloom; };
+
+    // --- Parse numeric bloom section (v2; feeds Eq PRUNING: with the
+    // predicate hashed in the column's domain (same rounding as
+    // typed_compare — see round_numeric_to_domain), a bloom negative is a
+    // sound prune: blooms have no false negatives and the hashes agree
+    // with eval by construction.) ---
+    BloomEntry num_blooms[256] = {};
     const uint8_t n_num_bloom = *p++;
     const uint32_t num_bloom_alloc = Schema::bloom_max_bytes(kBloomThreshold);
     for (uint8_t i = 0; i < n_num_bloom; ++i) {
-        p += 1 + 2;               // col_id + n_bits
-        p += num_bloom_alloc;     // bloom bytes
+        const uint8_t col_id = *p++;
+        uint16_t n_bits;
+        std::memcpy(&n_bits, p, 2); p += 2;
+        num_blooms[col_id] = {n_bits, p};
+        p += num_bloom_alloc;
     }
 
     // --- Parse string bloom section ---
-    struct BloomEntry { uint16_t n_bits; const uint8_t* bloom; };
     BloomEntry str_blooms[256] = {};
     const uint8_t n_string = *p++;
     const uint32_t bloom_alloc = Schema::bloom_max_bytes(kBloomThreshold);
@@ -549,13 +556,43 @@ bool summary_may_match(const uint8_t* summary, uint32_t summary_size,
             case ColumnType::Int32:
             case ColumnType::Int64:
             case ColumnType::Float: {
-                if (!num_ranges[col_idx].present) continue;  // no summary → can't prune
-                const auto& r = num_ranges[col_idx];
+                if (!num_ranges[col_idx].present &&
+                    num_blooms[col_idx].n_bits == 0) {
+                    continue;  // no summary → can't prune
+                }
+                const auto& r = num_ranges[col_idx];  // range ops below
                 switch (pred.op) {
-                    case PredicateOp::Eq:
-                        // If val is outside [min, max], leaf can't contain it.
-                        if (pred.value < r.min || pred.value > r.max) return false;
+                    case PredicateOp::Eq: {
+                        // Membership first (v2 blooms): a bloom negative is
+                        // a definitive prune, independent of the range —
+                        // this is what skips subtrees whose RANGE covers the
+                        // value but whose rows never do. Hash the literal
+                        // in the column's domain: typed_compare rounds the
+                        // predicate (Float narrows, ints llround), and the
+                        // build side hashes the stored domain value, so a
+                        // raw-double hash would miss rows eval matches.
+                        const double domain =
+                            round_numeric_to_domain(col.type, pred.value);
+                        if (num_blooms[col_idx].n_bits > 0) {
+                            if (!bloom_check(num_blooms[col_idx].bloom,
+                                             num_blooms[col_idx].n_bits,
+                                             filter_hash_numeric(domain)))
+                                return false;
+                            break;  // bloom positive → may match
+                        }
+                        // No bloom (high-cardinality column): range check,
+                        // ALSO on the domain-rounded value. The raw literal
+                        // false-prunes Float leaves at min==max: a leaf of
+                        // all-0.1f has min=max=0.10000000149…, and the
+                        // double 0.1 < min — yet eval matches (0.1 rounds
+                        // to 0.1f). typed_compare parity fixes that class.
+                        if (num_ranges[col_idx].present) {
+                            const auto& r = num_ranges[col_idx];
+                            if (domain < r.min || domain > r.max)
+                                return false;
+                        }
                         break;
+                    }
                     case PredicateOp::Lt:
                         if (r.min >= pred.value) return false;
                         break;

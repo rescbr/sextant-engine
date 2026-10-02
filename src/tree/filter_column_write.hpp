@@ -322,21 +322,23 @@ inline std::vector<uint32_t> distinct_hashes_set(const ColumnData& col,
 
 }  // namespace detail
 
-/// Bloom bit count for a distinct-value count, targeting a 1% designed FP
-/// rate: n_bits = ceil(distinct × -ln(0.01) / ln(2)²), rounded up to a byte
-/// multiple and capped at the allocated budget (bloom_alloc × 8 bits).
-/// Shared by the numeric / string / set sections so they size identically.
-inline uint32_t bloom_bits_for(size_t distinct, uint32_t bloom_alloc) {
-    constexpr double kLn2 = 0.6931471805599453;
-    constexpr double kNegLn001 = 4.605170185988091;
-    double raw_bits = static_cast<double>(distinct) * kNegLn001 /
-                      (kLn2 * kLn2);
-    uint32_t n_bits = static_cast<uint32_t>(std::ceil(raw_bits));
-    n_bits = (n_bits + 7u) & ~7u;
-    const uint32_t max_bits = bloom_alloc * 8u;
-    if (n_bits > max_bits) n_bits = max_bits;
-    if (n_bits == 0) n_bits = 8;  // need at least 1 byte
-    return n_bits;
+/**
+ * n_bits for EVERY bloom ever written (numeric / string / set): the
+ * FULL allocated budget. Sizing n_bits to the distinct count — the
+ * natural "target 1% FPR" design — is UNSOUND under merge:
+ * merge_filter_summary ORs bloom bytes and takes max(n_bits), but bit
+ * positions are hash % n_bits, so bits written modulo a small n_bits
+ * (a 1-point insert summary) are garbage once probed modulo a larger
+ * one (the leaf's) — the merge silently loses the inserted values'
+ * membership (measured 2026-10-02: insert-then-filtered-search lost
+ * every inserted row). A CONSTANT modulus makes every merge a pure
+ * byte-OR with identical semantics. The cost is nil: the bytes are
+ * allocated regardless, and more bits per element only LOWERS the FP
+ * rate below the design point (kBloomDesignedFpr stays a valid upper
+ * bound — the estimator's FP correction stays conservative).
+ */
+inline uint32_t bloom_full_bits(uint32_t bloom_alloc) {
+    return bloom_alloc * 8u;
 }
 
 /// Write the filter summary into `buf` (must be summary_size bytes, already
@@ -415,7 +417,7 @@ inline void write_filter_summary(uint8_t* buf, uint32_t summary_size,
         p += 1;
         const auto distinct = detail::distinct_hashes_numeric(filter_cols[c], count);
         if (!distinct.empty() && distinct.size() <= kBloomThreshold) {
-            const uint32_t n_bits = bloom_bits_for(distinct.size(), bloom_alloc);
+            const uint32_t n_bits = bloom_full_bits(bloom_alloc);
             std::memcpy(p, &n_bits, 2); p += 2;
             uint8_t* bloom = p;
             for (uint32_t h : distinct) {
@@ -448,9 +450,9 @@ inline void write_filter_summary(uint8_t* buf, uint32_t summary_size,
         p += 1;
         const auto distinct = detail::distinct_hashes_string(filter_cols[c], count);
         if (!distinct.empty() && distinct.size() <= kBloomThreshold) {
-            // n_bits targets a 1% FP rate within the fixed allocated budget
-            // (bloom_alloc × 8 bits) — see bloom_bits_for.
-            const uint32_t n_bits = bloom_bits_for(distinct.size(), bloom_alloc);
+            // Constant-modulus bloom (see bloom_full_bits): mergeable by
+            // pure byte-OR.
+            const uint32_t n_bits = bloom_full_bits(bloom_alloc);
             std::memcpy(p, &n_bits, 2); p += 2;
             uint8_t* bloom = p;
             // bloom bytes = n_bits / 8 (≤ bloom_alloc); rest stays zero.
@@ -484,7 +486,7 @@ inline void write_filter_summary(uint8_t* buf, uint32_t summary_size,
         p += 1;
         const auto distinct = detail::distinct_hashes_set(filter_cols[c], count);
         if (!distinct.empty() && distinct.size() <= kBloomThreshold) {
-            const uint32_t n_bits = bloom_bits_for(distinct.size(), bloom_alloc);
+            const uint32_t n_bits = bloom_full_bits(bloom_alloc);
             std::memcpy(p, &n_bits, 2); p += 2;
             uint8_t* bloom = p;
             for (uint32_t h : distinct) {
@@ -580,8 +582,8 @@ inline void merge_filter_summary(uint8_t* dst, const uint8_t* src,
                 if (s_scan[0] == d_col) {
                     uint16_t s_nbits;
                     std::memcpy(&s_nbits, s_scan + 1, 2);
-                    // Widen: max n_bits, OR the bits. Bits beyond either
-                    // side's n_bits are zero, so a full-budget OR is safe.
+                    // n_bits are equal by construction (bloom_full_bits —
+                    // constant modulus); the max() is belt-and-suspenders.
                     uint16_t merged_nbits = std::max(d_nbits, s_nbits);
                     std::memcpy(dp + 1, &merged_nbits, 2);
                     for (uint32_t b = 0; b < bloom_alloc; ++b)

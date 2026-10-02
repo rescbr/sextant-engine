@@ -2758,8 +2758,10 @@ std::vector<Candidate> IVFTreeIndex::search_brute_force_filtered(
 
         // Summary check: skip leaves that can't match.
         const uint8_t* summary = leaf_ptr + leaf_filter_offset();
-        if (!summary_may_match(summary, summary_size, manifest_.schema,
-                                config.predicates, pred_col_indices, geo_lng_col_indices))
+        const bool leaf_may = summary_may_match(
+            summary, summary_size, manifest_.schema,
+            config.predicates, pred_col_indices, geo_lng_col_indices);
+        if (!leaf_may)
             continue;
 
         // Parse filter columns for this leaf.

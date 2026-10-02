@@ -203,18 +203,20 @@ range to bloom.
 3. After engine release: retire `sextant-python`'s
    `_dedup_sort_truncate` + `k+64` over-fetch workaround.
 
-## 9. As-built deviations and follow-ups (2026-10-01, commit ab5853b)
+## 9. As-built deviations and follow-ups (2026-10-01, commit ab5853b;
+updated 2026-10-02)
 
-- **Numeric blooms are used for ESTIMATION only, not `summary_may_match`
-  pruning.** Pruning still uses min/max ranges (sound on fresh ancestors,
-  less precise than blooms). Enabling bloom pruning is now safe and is a
-  follow-up: it requires hashing the predicate through eval's domain
-  rounding (landed in the follow-up fix) so blooms can never false-prune
-  relative to `typed_compare`.
-- **Domain rounding (follow-up fix, same day)**: the predicate literal is
-  hashed in the column's domain — Float via `float(pred.value)`, integers
-  via `llround(pred.value)`, matching `typed_compare` exactly. Hashing the
-  raw double missed rows eval matches (Float 0.1 vs stored 0.1f).
+- **Numeric-bloom PRUNING is now ENABLED in `summary_may_match`** (Eq
+  only; range predicates keep min/max). Sound after two fixes: (a) the
+  predicate literal is hashed in the column's domain
+  (`round_numeric_to_domain`, shared by estimator and pruner so they
+  cannot disagree on rounding); (b) CONSTANT bloom modulus — every bloom
+  uses the full bit budget (`bloom_full_bits`), because ORing blooms
+  with different n_bits loses membership (bit positions are
+  hash % n_bits; measured: insert-then-filtered-search returned zero
+  rows when a 1-value insert delta merged into a 10-value leaf bloom).
+  The domain fix also repairs a latent Float range false-prune (a leaf
+  of all-0.1f, min=max=0.10000000149…, pruned by the raw double 0.1).
 - **`add_child_to_parent_` bonus fix**: split siblings' child entries now
   inherit the pre-split summary (were zeroed → numeric [0,0] range →
   false-prune risk).
@@ -230,8 +232,9 @@ range to bloom.
   entries all pay it. Needs a measured cold-bytes delta on a
   numeric-filtered corpus (geocoder) per BENCHMARK_RULES; possible layout
   refinement: gate the slot on cardinality mode known at build time.
-- **FP constant**: `kBloomDesignedFpr = 0.0194` — bits sized for 1% at
-  optimal k, probed with k=3.
+- **FP constant**: `kBloomDesignedFpr = 0.0194` is now an UPPER BOUND
+  (full-budget blooms are sparser than the design point); the estimator's
+  correction can only over-subtract — conservative toward the fallback.
 
 Translation to the segmented storage design lives in the workspace-root
 `docs/filter-summary-freshness-segment-translation.md`.
