@@ -561,6 +561,19 @@ bool summary_may_match(const uint8_t* summary, uint32_t summary_size,
                     continue;  // no summary → can't prune
                 }
                 const auto& r = num_ranges[col_idx];  // range ops below
+                // Domain-rounded literals for ALL numeric comparisons:
+                // typed_compare rounds the predicate (Float narrows, ints
+                // llround) and the stored min/max are exact promotions of
+                // domain values. The RAW double false-prunes at the
+                // half-ulp boundary — e.g. a Float leaf of all-0.1f has
+                // min=max=0.10000000149…, and `Le 0.1` prunes it although
+                // eval matches (0.1f <= float(0.1)); Eq has the same
+                // hazard via the bloom hash. (Geo predicates are EXEMPT:
+                // eval_predicate_geo compares raw doubles against
+                // promoted floats on both sides, so its raw-corner range
+                // checks below are already consistent.)
+                const double rv = round_numeric_to_domain(col.type, pred.value);
+                const double rv2 = round_numeric_to_domain(col.type, pred.value2);
                 switch (pred.op) {
                     case PredicateOp::Eq: {
                         // Membership first (v2 blooms): a bloom negative is
@@ -571,8 +584,7 @@ bool summary_may_match(const uint8_t* summary, uint32_t summary_size,
                         // predicate (Float narrows, ints llround), and the
                         // build side hashes the stored domain value, so a
                         // raw-double hash would miss rows eval matches.
-                        const double domain =
-                            round_numeric_to_domain(col.type, pred.value);
+                        const double domain = rv;
                         if (num_blooms[col_idx].n_bits > 0) {
                             if (!bloom_check(num_blooms[col_idx].bloom,
                                              num_blooms[col_idx].n_bits,
@@ -594,20 +606,20 @@ bool summary_may_match(const uint8_t* summary, uint32_t summary_size,
                         break;
                     }
                     case PredicateOp::Lt:
-                        if (r.min >= pred.value) return false;
+                        if (r.min >= rv) return false;
                         break;
                     case PredicateOp::Le:
-                        if (r.min > pred.value) return false;
+                        if (r.min > rv) return false;
                         break;
                     case PredicateOp::Gt:
-                        if (r.max <= pred.value) return false;
+                        if (r.max <= rv) return false;
                         break;
                     case PredicateOp::Ge:
-                        if (r.max < pred.value) return false;
+                        if (r.max < rv) return false;
                         break;
                     case PredicateOp::Between:
                         // [value, value2] must overlap [min, max].
-                        if (pred.value > r.max || pred.value2 < r.min) return false;
+                        if (rv > r.max || rv2 < r.min) return false;
                         break;
                     case PredicateOp::NotEq:
                     case PredicateOp::In:

@@ -1337,7 +1337,17 @@ TEST(NumericBloomPruning, SummaryMayMatchMembershipAndDomainRounding) {
     EXPECT_TRUE(may_match(eqf, 1))
         << "Float literal 0.1 must match stored 0.1f (domain rounding)";
 
-    // Range ops keep their semantics on the promoted min/max.
+    // Range ops keep their semantics on the promoted min/max — computed
+    // on the DOMAIN-ROUNDED literal (the half-ulp boundary case: `Le 0.1`
+    // on an all-0.1f summary must NOT prune; eval matches because
+    // typed_compare narrows the literal to 0.1f).
+    Predicate le01;
+    le01.column = "score"; le01.op = PredicateOp::Le; le01.value = 0.1;
+    EXPECT_TRUE(may_match(le01, 1))
+        << "Le 0.1 on all-0.1f summary: half-ulp boundary false prune";
+    Predicate lt01;
+    lt01.column = "score"; lt01.op = PredicateOp::Lt; lt01.value = 0.09;
+    EXPECT_FALSE(may_match(lt01, 1)) << "all values >= 0.1f > float(0.09)";
     Predicate lt0;
     lt0.column = "code"; lt0.op = PredicateOp::Lt; lt0.value = 0.0;
     EXPECT_FALSE(may_match(lt0, 0));
@@ -1394,6 +1404,97 @@ TEST(NumericBloomPruning, MergeAcrossDistinctCountsKeepsMembership) {
     // Absent-but-in-range (2, 4 inside [1,5]) still prunes.
     EXPECT_FALSE(code_may(2.0));
     EXPECT_FALSE(code_may(4.0));
+}
+
+// ===========================================================================
+// String-bloom freshness after insert (the v1-latent half of the modulus
+// bug): insert_batch merges a 1-value string delta summary into the leaf's
+// N-value bloom. With modulus-mismatched blooms the delta's membership was
+// silently lost — the inserted rows became invisible to Eq filters. Pins
+// the constant-modulus fix on the STRING path (the numeric path is covered
+// by InsertFilterFreshnessBothRoutes).
+// ===========================================================================
+TEST(TreeFilterColumns, InsertStringFilterFreshness) {
+    const uint64_t n = 1200;
+    const uint32_t dim = 16;
+    const auto base_path = write_test_fbin(
+        "tree_insert_str_fresh.fbin", n, dim, 12, 71);
+    const auto tree_path = (std::filesystem::temp_directory_path() /
+                            "tree_insert_str_fresh.tree").string();
+    std::filesystem::remove(tree_path);
+
+    Schema schema;
+    schema.columns.push_back({"category", ColumnType::String});
+
+    std::vector<ColumnData> cols(1);
+    cols[0].type = ColumnType::String;
+    auto push_str = [&](uint64_t i, const std::string& v) {
+        cols[0].str_offsets.push_back(
+            static_cast<uint32_t>(cols[0].str_data.size()));
+        cols[0].str_lengths.push_back(static_cast<uint16_t>(v.size()));
+        cols[0].str_data.insert(cols[0].str_data.end(),
+                                v.data(), v.data() + v.size());
+    };
+    for (uint64_t i = 0; i < n; ++i)
+        push_str(i, "cat_" + std::to_string(i % 8));
+
+    IVFTreeIndex::BuildConfig cfg;
+    cfg.params.metric = MetricKind::L2Sq;
+    cfg.params.quantizer_type = "pq";
+    cfg.params.pq4_m = 8;
+    cfg.params.scan_pq_bits = 4;
+    cfg.k_root = 4;
+    cfg.leaf_capacity = 200;
+    cfg.num_threads = 2;
+    cfg.filter_schema = schema;
+    cfg.filter_column_data = cols;
+
+    ([&]{ FbinSource s(base_path);
+          return IVFTreeIndex::build_streaming_pca(s, tree_path, cfg); })();
+    auto idx = IVFTreeIndex::open(tree_path, 0, 1, 0, /*writable=*/true);
+
+    // Insert 40 rows carrying a NEW string value.
+    const uint32_t n_ins = 40;
+    std::vector<IVFTreeIndex::InsertPoint> points;
+    std::vector<float> storage(n_ins * dim);
+    std::mt19937 rng(71);
+    for (uint32_t i = 0; i < n_ins; ++i) {
+        for (uint32_t d = 0; d < dim; ++d)
+            storage[i * dim + d] =
+                std::uniform_real_distribution<float>(-10, 10)(rng);
+        std::vector<ColumnData> fv(1);
+        fv[0].type = ColumnType::String;
+        fv[0].str_offsets = {0};
+        fv[0].str_lengths = {3};
+        fv[0].str_data = {'n', 'e', 'w'};
+        points.push_back({&storage[i * dim],
+                          static_cast<RowId>(n + i), std::move(fv), {}});
+    }
+    idx->insert_batch(points);
+
+    Predicate pred;
+    pred.column = "category";
+    pred.op = PredicateOp::Eq;
+    pred.str_value = "new";
+    SearchConfig scfg;
+    scfg.k = 10;
+    scfg.n_probe = 4;
+    scfg.predicates = {pred};
+
+    uint32_t found = 0;
+    for (uint32_t t = 0; t < 5; ++t) {
+        // k = n_ins so the search can surface every findable insert.
+        auto all = idx->search(&std::vector<float>(dim, 0.5f)[0],
+                               n_ins, scfg);
+        for (const auto& c : all)
+            if (c.row_id >= static_cast<int64_t>(n)) ++found;
+    }
+    EXPECT_GT(found, 0)
+        << "inserted string values invisible to Eq filter (bloom merge "
+           "lost the delta's membership)";
+
+    std::filesystem::remove(base_path);
+    std::filesystem::remove(tree_path);
 }
 
 TEST(GeoPredicate, SummaryMayMatchGeoRadius) {
