@@ -160,6 +160,59 @@ struct LeafMeta {
     std::vector<float16_t> centroid;  // dim FP16 values
 };
 
+// ---------------------------------------------------------------------------
+// Gate-0d routing carry (`--carry-routing <prev.tree>`): the previous
+// generation's ROUTING state, read once from an opened tree and consulted by
+// the training and emission phases. Semantics per piece in BuildConfig.
+// ---------------------------------------------------------------------------
+struct CarryState {
+    const IVFTreeIndex& prev;
+    bool centroids = false, pca = false, plane = false, membership = false;
+    uint32_t n_prev_leaves = 0;
+    std::vector<float> root_fp16;          // k_root × dim (stored root centroids)
+    std::vector<float> leaf_fp16;          // n_prev_leaves × dim (stored leaf centroids)
+    std::vector<uint32_t> leaf_parent;     // n_prev_leaves → root child
+    std::vector<uint32_t> leaf_count;      // n_prev_leaves → stored slots
+    std::vector<std::vector<uint32_t>> root_to_leaves;  // root child → leaf ids, ascending
+    // row → previous (leaf, slot) copies, CSR: row_off[r]..row_off[r+1] index
+    // row_ls (leaf << 32 | slot), ascending leaf. Closure replicas give a
+    // row several entries.
+    std::vector<uint32_t> row_off;
+    std::vector<uint64_t> row_ls;
+    // The whole previous v1 plane extent, pinned for the build (b1g rows are
+    // extracted per carried slot through PlaneIndex::debug_row_nibs).
+    io::Buf plane_buf;
+    const uint8_t* plane_blob = nullptr;
+    size_t plane_len = 0;
+    bool plane_readable = false;
+
+    // ---- Emission bookkeeping (serial merge only) ----
+    std::vector<uint32_t> part_flushed;   // per partition: flushes so far
+    std::vector<uint8_t> row_kept;        // per row: kept its leaf in some slot
+    // ---- Stats ----
+    uint64_t slots = 0, kept_leaf_slots = 0;
+    uint64_t plane_carried = 0, plane_reencoded = 0;
+    uint64_t drift_compared = 0, drift_rows_flipped = 0, drift_bits = 0, drift_bits_total = 0;
+    uint64_t slot_mismatch = 0, slot_checked = 0;
+    uint32_t carried_leaves = 0, derived_leaves = 0;
+
+    explicit CarryState(const IVFTreeIndex& p) : prev(p) {}
+
+    /// The (leaf, slot) the previous generation holds for row `row` in leaf
+    /// `leaf`; slot via `slot_out`. False when the row was not in that leaf.
+    bool prev_slot(uint64_t row, uint32_t leaf, uint32_t* slot_out) const {
+        for (uint32_t k = row_off[static_cast<size_t>(row)];
+             k < row_off[static_cast<size_t>(row) + 1]; ++k) {
+            const uint64_t v = row_ls[k];
+            if (static_cast<uint32_t>(v >> 32) == leaf) {
+                if (slot_out) *slot_out = static_cast<uint32_t>(v & 0xffffffffu);
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
 /// All shared state for the streaming PCA build, threaded through the helper
 /// phases. Deliberately a plain data struct (no methods); the helpers below
 /// mutate it directly. A single constructor binds the three reference members
@@ -241,6 +294,8 @@ struct TreeBuildContext {
     std::vector<float> anchor_centroids;   // prev n_leaves × dim
     std::vector<float> anchor_mean;        // dim (count-weighted mean)
     uint64_t anchor_matched = 0, anchor_leaves = 0;
+    // --- Gate-0d routing carry (cfg.carry_routing); see CarryState ---
+    std::unique_ptr<struct CarryState> carry;
     // Scalar + InnerProduct: leaves carry a per-vector fp16 IP bias
     // (||x||/||x_hat||) between codes and row_ids.
     bool has_ip_bias = false;
@@ -257,6 +312,133 @@ struct TreeBuildContext {
     // --- Cardinality table (Phase D) ---
     CardinalityTable card_table;
 };
+
+/// Validate the carry configuration against the previous tree and load its
+/// routing state (resident nodes, PCA blob views, leaf row ids, plane extent).
+void init_carry_state(TreeBuildContext& ctx) {
+    const auto& cfg = ctx.cfg;
+    const auto& prev = *cfg.carry_routing;
+    auto cs = std::make_unique<CarryState>(prev);
+    cs->membership = cfg.carry_membership;
+    cs->centroids = cfg.carry_centroids || cs->membership;
+    cs->pca = cfg.carry_pca || cs->membership;
+    cs->plane = cfg.carry_plane || cs->membership;
+    const auto bad = [](const std::string& why) {
+        throw Error(ErrorCode::InvalidParam, "--carry-routing: " + why);
+    };
+    if (cfg.anchor_quantizers != cfg.carry_routing)
+        bad("the previous tree must be the one named by --anchor-quantizers "
+            "(the quantizer grid is carried too)");
+    if (cfg.carry_pca && !cfg.carry_centroids)
+        bad("--carry-pca needs --carry-centroids (the centroids live in the PCA basis)");
+    if (cfg.carry_plane && !cfg.carry_centroids)
+        bad("--carry-plane needs --carry-centroids (plane rows belong to leaves)");
+    if (!cfg.initial_centroids.empty())
+        bad("--initial-centroids cannot be combined with carried centroids");
+    if (prev.depth() > 2)
+        bad("previous tree depth " + std::to_string(prev.depth()) +
+            " is not supported (depth <= 2 only)");
+    if (prev.k_root() != ctx.k_root)
+        bad("previous tree k_root " + std::to_string(prev.k_root()) +
+            " != this build's " + std::to_string(ctx.k_root) +
+            " (same row count / leaf capacity required)");
+    if (ctx.pca_disabled || prev.pca_dims_view() != ctx.pca_dims)
+        bad("previous tree PCA dims " + std::to_string(prev.pca_dims_view()) +
+            " != this build's " + std::to_string(ctx.pca_dims));
+    if (prev.n_vectors() != ctx.n)
+        bad("previous tree holds " + std::to_string(prev.n_vectors()) +
+            " rows, this build has " + std::to_string(ctx.n));
+    if (cs->plane) {
+        if (!cfg.plane_attach)
+            bad("--carry-plane needs the routing plane (--no-plane-attach is off)");
+        if (!prev.has_plane())
+            bad("previous tree has no routing plane");
+        if (cfg.plane_layout != 0)
+            bad("--carry-plane writes the blob (v1) plane layout only");
+    }
+
+    // Stored routing centroids + hierarchy (resident nodes).
+    cs->root_fp16 = prev.debug_root_centroids();
+    cs->leaf_fp16 = prev.debug_leaf_centroids();
+    cs->leaf_parent = prev.debug_leaf_parent();
+    cs->n_prev_leaves = prev.n_leaves();
+    if (cs->root_fp16.size() != static_cast<size_t>(ctx.k_root) * ctx.dim ||
+        cs->leaf_fp16.size() != static_cast<size_t>(cs->n_prev_leaves) * ctx.dim ||
+        cs->leaf_parent.size() != cs->n_prev_leaves)
+        bad("previous tree's routing nodes are inconsistent with its manifest");
+    cs->root_to_leaves.resize(ctx.k_root);
+    cs->leaf_count.resize(cs->n_prev_leaves);
+    const auto leaves = prev.debug_leaf_info();
+    for (uint32_t l = 0; l < cs->n_prev_leaves; ++l) {
+        if (cs->leaf_parent[l] >= ctx.k_root)
+            bad("previous tree has a leaf without a parent node");
+        cs->root_to_leaves[cs->leaf_parent[l]].push_back(l);
+        cs->leaf_count[l] = leaves[l].count;
+    }
+
+    // row → (leaf, slot): every leaf's row-id array, read page-ordered by a
+    // few threads (one direct read per leaf, as TreeSource does).
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint32_t nth = 8;
+        std::vector<std::vector<std::pair<uint64_t, uint64_t>>> parts(nth);
+        std::vector<std::thread> th;
+        auto range = [&](uint32_t t) {
+            auto& out = parts[t];
+            const uint32_t per = (cs->n_prev_leaves + nth - 1) / nth;
+            for (uint32_t l = t * per; l < std::min(cs->n_prev_leaves, (t + 1) * per); ++l) {
+                const auto rids = prev.debug_leaf_row_ids(l);
+                for (uint32_t s = 0; s < rids.size(); ++s)
+                    out.emplace_back(static_cast<uint64_t>(rids[s]),
+                                     (static_cast<uint64_t>(l) << 32) | s);
+            }
+        };
+        for (uint32_t t = 1; t < nth; ++t) th.emplace_back(range, t);
+        range(0);
+        for (auto& x : th) x.join();
+        uint64_t total = 0;
+        for (const auto& p : parts) total += p.size();
+        std::vector<std::pair<uint64_t, uint64_t>> flat;
+        flat.reserve(static_cast<size_t>(total));
+        for (auto& p : parts)
+            for (auto& e : p) flat.emplace_back(e.first, e.second);
+        std::sort(flat.begin(), flat.end());  // by row, then leaf, then slot
+        // Counting sort into the CSR: row_off[r] .. row_off[r+1] indexes row_ls.
+        cs->row_off.assign(static_cast<size_t>(ctx.n) + 1, 0);
+        for (const auto& e : flat) ++cs->row_off[static_cast<size_t>(e.first) + 1];
+        for (uint64_t r = 0; r < ctx.n; ++r)
+            cs->row_off[static_cast<size_t>(r) + 1] += cs->row_off[static_cast<size_t>(r)];
+        cs->row_ls.resize(flat.size());
+        {
+            std::vector<uint64_t> fill(cs->row_off.begin(), cs->row_off.end() - 1);
+            for (const auto& e : flat) cs->row_ls[fill[static_cast<size_t>(e.first)]++] = e.second;
+        }
+        cs->row_kept.assign(static_cast<size_t>(ctx.n), 0);
+        spdlog::info("[sextant] carry: read {} leaf slots of {} leaves into the "
+                     "row → (leaf, slot) map in {:.1f}s", total, cs->n_prev_leaves,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+
+    // Plane: pin the whole v1 extent (b1g rows only).
+    if (cs->plane || prev.has_plane()) {
+        const auto* pi = prev.plane();
+        if (pi && !pi->v2_layout() && pi->meta().encoding == PlaneEncoding::B1G &&
+            pi->meta().rank == cfg.plane_rank) {
+            cs->plane_buf = prev.debug_plane_extent();
+            cs->plane_blob = reinterpret_cast<const uint8_t*>(cs->plane_buf.data());
+            cs->plane_len = cs->plane_buf.size();
+            cs->plane_readable = true;
+        } else if (cs->plane) {
+            bad("previous tree's plane must be b1g in the blob (v1) layout at "
+                "rank " + std::to_string(cfg.plane_rank));
+        }
+    }
+    spdlog::info("[sextant] carry: mode={} centroids={} pca={} plane={} "
+                 "(prev leaves={} plane rows readable={})",
+                 cs->membership ? "membership" : "nearest", cs->centroids, cs->pca,
+                 cs->plane, cs->n_prev_leaves, cs->plane_readable);
+    ctx.carry = std::move(cs);
+}
 
 // ---------------------------------------------------------------------------
 // Phase 1: read the source header (count/dim) and resolve all build params
@@ -617,6 +799,10 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
                 ctx.anchor_mean[d] /= static_cast<float>(total);
         }
     }
+    // Gate-0d: the routing state comes from the same previous tree.
+    if (ctx.cfg.carry_routing) init_carry_state(ctx);
+    const CarryState* const carry = ctx.carry.get();
+    const IVFTreeIndex* const carry_prev = ctx.cfg.carry_routing;  // null unless carrying
     if (coder_has_global) {
         spdlog::info("[sextant] build_streaming_pca: trained {} in {:.2f}s",
                      ctx.coder->family_name(),
@@ -645,7 +831,14 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
     // Good — the function handles centering internally.
     std::vector<double> eigvals;
     std::vector<float> rotation;
-    if (ctx.pca_disabled) {
+    if (carry && carry->pca) {
+        // Gate-0d: the previous generation's routing basis, verbatim.
+        rotation.assign(static_cast<size_t>(pca_dims) * dim, 0.0f);
+        std::copy_n(carry_prev->pca_proj_view(), static_cast<size_t>(pca_dims) * dim,
+                    rotation.begin());
+        spdlog::info("[sextant] carry: PCA basis carried from the previous "
+                     "generation ({} dims, not refit)", pca_dims);
+    } else if (ctx.pca_disabled) {
         // Identity rotation: k-means works in centered full-dim space
         // (equivalent to raw-space k-means); no eigendecomposition, no
         // pca blob to store. mean_proj[k] = mean[k] falls out below.
@@ -674,6 +867,9 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
     for (uint16_t d = 0; d < dim; ++d) mean[d] /= train_n;
 
     std::vector<float> mean_proj(pca_dims);
+    if (carry && carry->pca) {
+        std::copy_n(carry_prev->pca_proj_mean_view(), pca_dims, mean_proj.begin());
+    } else
     for (uint32_t k = 0; k < pca_dims; ++k) {
         double acc = 0.0;
         for (uint16_t d = 0; d < dim; ++d)
@@ -682,7 +878,7 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
     }
 
     double var_explained = 0.0, var_total = 0.0;
-    if (!ctx.pca_disabled) {
+    if (!ctx.pca_disabled && !eigvals.empty()) {  // no eigenvalues on a carried basis
         for (uint16_t i = 0; i < dim; ++i) var_total += eigvals[i];
         for (uint32_t k = 0; k < pca_dims; ++k) var_explained += eigvals[k];
         spdlog::info("[sextant] build_streaming_pca: PCA {}→{} dims, "
@@ -733,7 +929,25 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
     auto m_kmeans = ctx.metrics.start("kmeans");
     std::vector<std::vector<float>> root_centroids_pca(k_root);
     const bool geo_init = !cfg.initial_centroids.empty();
-    if (geo_init) {
+    const bool carry_c = carry && carry->centroids;
+    if (carry_c) {
+        // Gate-0d: root centroids carried. With the carried basis they are the
+        // previous PCA-blob values (exact); with a refit basis the stored fp16
+        // original-space centroids are re-expressed in the new basis.
+        const auto* prev_rc = carry_prev->pca_root_centroids_view();
+        for (uint32_t c = 0; c < k_root; ++c) {
+            root_centroids_pca[c].resize(pca_dims);
+            for (uint32_t k = 0; k < pca_dims; ++k) {
+                if (carry->pca)
+                    root_centroids_pca[c][k] = prev_rc[static_cast<size_t>(c) * pca_dims + k];
+                else
+                    root_centroids_pca[c][k] = simd::dot_f32(
+                        &rotation[k * dim], &carry->root_fp16[static_cast<size_t>(c) * dim], dim) - mean_proj[k];
+            }
+        }
+        spdlog::info("[sextant] carry: {} root centroids carried ({}), no k-means",
+                     k_root, carry->pca ? "PCA-blob values" : "re-expressed in the refit PCA basis");
+    } else if (geo_init) {
         if (cfg.initial_centroids.size() !=
             static_cast<size_t>(k_root) * dim) {
             throw Error(ErrorCode::InvalidParam,
@@ -765,7 +979,7 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
 
     std::vector<uint32_t> prev_assign(train_n, UINT32_MAX);
     std::vector<uint32_t> best(train_n);
-    const uint32_t sample_iters =
+    const uint32_t sample_iters = carry_c ? 0u :
         (geo_init && cfg.max_lloyd_passes == 0) ? 0u : 10u;
     for (uint32_t iter = 0; iter < sample_iters; ++iter) {
         std::vector<std::vector<uint32_t>> assigns(k_root);
@@ -850,7 +1064,14 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
         // train_rows = train_n => stride 1 over the pre-strided sample: the
         // SAME rows attach_plane would sample from the full corpus.
         pcfg.train_rows = train_n;
-        ctx.plane_writer.train(plane_sample.data(), train_n, dim, pcfg);
+        if (carry && carry->plane) {
+            // Gate-0d: carried plane rows are only valid under the previous
+            // basis/mean/codebook — adopt the header instead of training.
+            ctx.plane_writer.adopt(*carry_prev->plane());
+            spdlog::info("[sextant] carry: plane header (basis/mean/codebook) carried");
+        } else {
+            ctx.plane_writer.train(plane_sample.data(), train_n, dim, pcfg);
+        }
         ctx.plane_writer.prepare(0);  // leaves grow on demand
         if (cfg.plane_layout == 0)
             ctx.plane_writer.enable_spill(ctx.output_path +
@@ -891,7 +1112,11 @@ void run_lloyd_refinement(TreeBuildContext& ctx) {
     // write leaves.
     const auto t_lloyd = std::chrono::steady_clock::now();
     auto m_lloyd = ctx.metrics.start("lloyd");
-    const uint32_t max_lloyd_passes = cfg.max_lloyd_passes > 0 ? cfg.max_lloyd_passes : 10;
+    const uint32_t max_lloyd_passes = (ctx.carry && ctx.carry->centroids)
+        ? 0u  // Gate-0d: carried centroids are not refined
+        : (cfg.max_lloyd_passes > 0 ? cfg.max_lloyd_passes : 10);
+    if (max_lloyd_passes == 0)
+        spdlog::info("[sextant] carry: Lloyd refinement skipped (centroids carried)");
 
     // Per-cluster accumulators (double for numerical stability).
     std::vector<std::vector<double>> cluster_sums(k_root, std::vector<double>(pca_dims, 0.0));
@@ -1234,6 +1459,25 @@ void run_lloyd_refinement(TreeBuildContext& ctx) {
     }
 }
 
+/// Gate-0d: the carried leaf of root child `c` whose stored fp16 centroid is
+/// nearest to `xi` (original space). The caller guarantees the child has
+/// leaves.
+inline uint32_t nearest_carried_leaf(const CarryState& carry, const float* xi,
+                                     uint32_t c, uint32_t dim) {
+    float bl = std::numeric_limits<float>::max();
+    uint32_t bestl = UINT32_MAX;
+    for (uint32_t l : carry.root_to_leaves[c]) {
+        const float* lc = &carry.leaf_fp16[static_cast<size_t>(l) * dim];
+        float dl = 0.f;
+        for (uint32_t dd = 0; dd < dim; ++dd) {
+            const float e = xi[dd] - lc[dd];
+            dl += e * e;
+        }
+        if (dl < bl) { bl = dl; bestl = l; }
+    }
+    return bestl;
+}
+
 // ---------------------------------------------------------------------------
 // Phase 4: the streaming emission pass. Initializes per-cluster leaf buffers,
 // defines the serialize_filter_row + flush_buffer lambdas, projects root centroids
@@ -1262,6 +1506,29 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
     // Phase I: per-cluster closure epsilon. Falls back to global if not
     // populated (e.g. if d_eff measurement was skipped).
     const auto& per_cluster_eps = ctx.cluster_closure_eps;
+    // --- Gate-0d routing carry. Partitions are the emission's append targets:
+    // the root cluster normally; with carried centroids re-assigned per row
+    // (nearest carried leaf), the carried LEAF — several leaves of one cluster
+    // then receive rows interleaved, so each is its own staged partition.
+    CarryState* const carry = ctx.carry.get();  // stats are written in the serial merge
+    const bool carry_c = carry && carry->centroids;
+    const bool nearest_leaf = carry_c && !carry->membership;
+    const uint32_t n_parts = nearest_leaf ? carry->n_prev_leaves : k_root;
+    std::vector<uint32_t> n_leaves_in_cluster(k_root, 0);
+    std::vector<uint32_t> part_flushed(n_parts, 0);  // flushes so far per partition
+    auto part_cluster = [&](uint32_t p) {
+        return nearest_leaf ? carry->leaf_parent[p] : p;
+    };
+    // The previous leaf a partition's CURRENT buffer is filling (UINT32_MAX =
+    // a re-derived leaf): nearest-leaf mode = the partition itself until its
+    // first flush; membership mode = the n-th previous leaf of the cluster.
+    auto part_prev_leaf = [&](uint32_t p) -> uint32_t {
+        if (!carry_c) return UINT32_MAX;
+        if (nearest_leaf) return part_flushed[p] == 0 ? p : UINT32_MAX;
+        const uint32_t cl = p;
+        const auto& ls = carry->root_to_leaves[cl];
+        return n_leaves_in_cluster[cl] < ls.size() ? ls[n_leaves_in_cluster[cl]] : UINT32_MAX;
+    };
     // --- 6. Emission pass: assign + encode + write leaves ---
     const auto t_stream = std::chrono::steady_clock::now();
     auto m_stream = ctx.metrics.start("stream");
@@ -1317,7 +1584,7 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
         // Empty when not local_pq.
         std::vector<float16_t> fp16_vecs;
     };
-    std::vector<LeafBuffer> buffers(k_root);
+    std::vector<LeafBuffer> buffers(n_parts);
     for (auto& b : buffers) b.centroid_sum.assign(dim, 0.0);
 
     if (has_filter) {
@@ -1439,7 +1706,6 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
     // Per-root-cluster leaf ordering (global leaf index per cluster). Built
     // during emission and consumed by the internal-node write phase.
     ctx.root_to_leaves.resize(k_root);
-    std::vector<uint32_t> n_leaves_in_cluster(k_root, 0);
     std::vector<LeafMeta>& leaf_metas = ctx.leaf_metas;  // grows as leaves are flushed
     std::vector<std::vector<uint8_t>>& leaf_summaries = ctx.leaf_summaries;
 
@@ -1447,15 +1713,20 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
     // row ids / filter values / payload bytes) go to `<output>.stage` instead
     // of accumulating in RAM. finish() (and the destructor, on exception)
     // unlinks the temp file.
-    ClusterStage stage(ctx.output_path + ".stage", k_root,
+    ClusterStage stage(ctx.output_path + ".stage", n_parts,
                        cfg.stage_budget_mb << 20);
 
     const uint32_t cpb = (scan_bits == 4) ? 32 : 16;
     const uint32_t bb = m4 * 16;
 
-    auto flush_buffer = [&](uint32_t c) {
-        auto& buf = buffers[c];
+    auto flush_buffer = [&](uint32_t p) {
+        auto& buf = buffers[p];
         if (buf.staged_rows == 0) return;
+        const uint32_t c = part_cluster(p);  // root cluster owning this leaf
+        // Gate-0d: this flush emits the carried previous leaf itself, or a
+        // re-derived (overflow / unmatched) leaf.
+        const uint32_t prev_leaf = part_prev_leaf(p);
+        const bool carried_leaf = prev_leaf != UINT32_MAX;
 
         // Rebuild the transient per-leaf buffers from the disk stage. The
         // vectors below are leaf-sized only (cleared again at the bottom of
@@ -1472,7 +1743,7 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
             for (uint32_t cc = 0; cc < n_schema_cols; ++cc)
                 buf.filter_cols[cc].type = cfg.filter_schema.columns[cc].type;
         }
-        stage.for_each(c, [&](const uint8_t* rec, uint32_t rec_len) {
+        stage.for_each(p, [&](const uint8_t* rec, uint32_t rec_len) {
             StagedRow row;
             std::string perr;
             if (!staged_parse(rec, rec_len, row, perr))
@@ -1524,8 +1795,27 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
         compute_centroid_spherical(buf.centroid_sum.data(), buf.centroid_count,
                                    dim, metric, centroid_f32.data());
         std::vector<float16_t> leaf_centroid(dim);
-        for (uint16_t d = 0; d < dim; ++d)
-            leaf_centroid[d] = static_cast<float16_t>(centroid_f32[d]);
+        if (carried_leaf) {
+            // Gate-0d: the ROUTING centroid is the previous leaf's stored
+            // fp16 centroid, verbatim (the member mean still feeds the coder).
+            for (uint16_t d = 0; d < dim; ++d)
+                leaf_centroid[d] = static_cast<float16_t>(
+                    carry->leaf_fp16[static_cast<size_t>(prev_leaf) * dim + d]);
+            if (carry->membership) {
+                // Identity check: same members in the same slot order?
+                const auto prids = carry->prev.debug_leaf_row_ids(prev_leaf);
+                carry->slot_checked += count;
+                if (prids.size() != count) ++carry->slot_mismatch;
+                for (size_t i = 0; i < std::min<size_t>(prids.size(), count); ++i)
+                    if (static_cast<uint64_t>(buf.row_ids[i]) != static_cast<uint64_t>(prids[i]))
+                        ++carry->slot_mismatch;
+            }
+            ++carry->carried_leaves;
+        } else {
+            for (uint16_t d = 0; d < dim; ++d)
+                leaf_centroid[d] = static_cast<float16_t>(centroid_f32[d]);
+            if (carry) ++carry->derived_leaves;
+        }
 
         // Phase C: filter column region size for this leaf.
         const uint64_t fcb = has_filter
@@ -1633,6 +1923,7 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
         // Gate-0b per-leaf anchoring (local families): nearest previous leaf
         // in raw space, accepted when within anchor_max_rel_dist of the old
         // centroid's distance from the previous corpus mean.
+        std::vector<uint8_t> anchor_copy;
         if (ctx.anchor_prev && !ctx.anchor_centroids.empty()) {
             ++ctx.anchor_leaves;
             const uint32_t nl = static_cast<uint32_t>(ctx.anchor_centroids.size() / dim);
@@ -1648,10 +1939,11 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
             float r2 = 0.f;
             for (uint16_t d = 0; d < dim; ++d) { const float e = c[d] - ctx.anchor_mean[d]; r2 += e * e; }
             const float rel = cfg.anchor_max_rel_dist;
+            if (carried_leaf) { bl = prev_leaf; best = 0.f; }
             if (best <= rel * rel * r2) {
                 // Direct-read index: keep a private copy of the matched leaf alive
-                // for the flush (no mapping exists to point into).
-                std::vector<uint8_t> anchor_copy = ctx.anchor_prev->debug_leaf_copy(bl);
+                // until flush_leaf has consumed it (declared outside this block).
+                anchor_copy = ctx.anchor_prev->debug_leaf_copy(bl);
                 fin.anchor_leaf = anchor_copy.data();
                 ++ctx.anchor_matched;
             }
@@ -1688,7 +1980,7 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
         std::vector<uint8_t> plane_rows;
         uint64_t plane_off = 0;
         if (ctx.plane && cfg.plane_layout == 1) {
-            plane_rows = ctx.plane_writer.detach_leaf_blocks(c, count);
+            plane_rows = ctx.plane_writer.detach_leaf_blocks(p, count);
             plane_off = (fcb > 0)
                 ? lh->filter_columns_offset + fcb
                 : rowids_off + static_cast<uint64_t>(count) * sizeof(RowId);
@@ -1719,12 +2011,13 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
         ctx.root_to_leaves[c].push_back(
             static_cast<uint32_t>(leaf_metas.size()));
         n_leaves_in_cluster[c]++;
+        ++part_flushed[p];
 
         leaf_metas.push_back(LeafMeta{page, npg, std::move(leaf_centroid)});
         leaf_summaries.push_back(std::move(leaf_summary));
         if (ctx.plane && cfg.plane_layout == 0) {
             const auto leaf_id = static_cast<uint32_t>(leaf_metas.size() - 1);
-            ctx.plane_writer.transfer_leaf(c, leaf_id);
+            ctx.plane_writer.transfer_leaf(p, leaf_id);
             ctx.plane_leaf_counts.push_back(count);
         }
 
@@ -1757,7 +2050,7 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
         trim(buf.fp16_vecs, 2);
         trim(buf.codes, 1);
         trim(buf.payload_store, 1);
-        stage.drop(c);
+        stage.drop(p);
         if (has_filter) {
             buf.filter_cols.assign(n_schema_cols, ColumnData{});
             for (uint32_t cc = 0; cc < n_schema_cols; ++cc)
@@ -1792,6 +2085,13 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
     ctx.root_centroids_fp16.resize(k_root);
     for (uint32_t c = 0; c < k_root; ++c) {
         ctx.root_centroids_fp16[c].resize(dim);
+        if (carry_c) {
+            // Gate-0d: stored root centroids, verbatim.
+            for (uint16_t d = 0; d < dim; ++d)
+                ctx.root_centroids_fp16[c][d] = static_cast<float16_t>(
+                    carry->root_fp16[static_cast<size_t>(c) * dim + d]);
+            continue;
+        }
         for (uint16_t d = 0; d < dim; ++d) {
             double val = mean[d];
             for (uint32_t k = 0; k < pca_dims; ++k)
@@ -1843,7 +2143,7 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
             ? 0u
             : std::max(1u, cfg.cardinality_cap / std::max(1u, hw));
         for (uint32_t t = 0; t < hw; ++t) {
-            thread_buffers[t].resize(k_root);
+            thread_buffers[t].resize(n_parts);
             if (has_filter)
                 thread_cards[t].init(cfg.filter_schema, ctx.n, card_thread_cap,
                                      &cfg.cardinality_spec);
@@ -1972,12 +2272,59 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
                             // derived from its local d_eff. A vector is
                             // replicated into c if dist(v,c) is within
                             // cluster_closure_eps[c] of the nearest distance.
-                            for (uint32_t c = 0; c < k_root; ++c) {
-                                const float d = dists[c];
-                                const float eps = (c < per_cluster_eps.size())
-                                    ? per_cluster_eps[c] : closure_epsilon;
-                                if (std::fabs(d - min_d) <= eps)
-                                    chunk_targets[i].push_back(c);
+                            if (nearest_leaf) {
+                                // Gate-0d (carried centroids, re-assign):
+                                // the same closure rule picks the target root
+                                // children; inside each, the row goes to the
+                                // NEAREST carried leaf (stored fp16 centroid,
+                                // original space).
+                                // A carried child without leaves (no row in
+                                // the previous generation) cannot take the
+                                // row; remember the nearest child that HAS
+                                // leaves as the fallback target.
+                                uint32_t fb_c = UINT32_MAX;
+                                float fb_d = std::numeric_limits<float>::max();
+                                for (uint32_t c = 0; c < k_root; ++c) {
+                                    const float d = dists[c];
+                                    if (!carry->root_to_leaves[c].empty() && d < fb_d) {
+                                        fb_d = d; fb_c = c;
+                                    }
+                                    const float eps = (c < per_cluster_eps.size())
+                                        ? per_cluster_eps[c] : closure_epsilon;
+                                    if (std::fabs(d - min_d) > eps ||
+                                        carry->root_to_leaves[c].empty())
+                                        continue;
+                                    chunk_targets[i].push_back(
+                                        nearest_carried_leaf(*carry, xi, c, dim));
+                                }
+                                if (chunk_targets[i].empty() && fb_c != UINT32_MAX)
+                                    chunk_targets[i].push_back(
+                                        nearest_carried_leaf(*carry, xi, fb_c, dim));
+                            } else if (carry && carry->membership) {
+                                // Gate-0d (identity arm): the row's previous
+                                // clusters, in cluster order — streaming in
+                                // row-id order then refills each previous leaf
+                                // with the same members in the same slots.
+                                const uint64_t row = static_cast<uint64_t>(chunk_row_ids[i]);
+                                uint32_t last = UINT32_MAX;
+                                std::vector<uint32_t> cl;
+                                for (uint32_t k = carry->row_off[static_cast<size_t>(row)];
+                                     k < carry->row_off[static_cast<size_t>(row) + 1]; ++k) {
+                                    const uint32_t lf = static_cast<uint32_t>(carry->row_ls[k] >> 32);
+                                    const uint32_t pc = carry->leaf_parent[lf];
+                                    if (std::find(cl.begin(), cl.end(), pc) == cl.end()) cl.push_back(pc);
+                                }
+                                std::sort(cl.begin(), cl.end());
+                                (void)last;
+                                for (uint32_t pc : cl) chunk_targets[i].push_back(pc);
+                            } else {
+                                for (uint32_t c = 0; c < k_root; ++c) {
+                                    const float d = dists[c];
+                                    const float eps = (c < per_cluster_eps.size())
+                                        ? per_cluster_eps[c] : closure_epsilon;
+                                    if (std::fabs(d - min_d) <= eps)
+                                        chunk_targets[i].push_back(c);
+                                }
                             }
                         }
                     }, start, end));
@@ -2180,23 +2527,71 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
             // thread 0..n_threads-1 reproduces the original global vector
             // order, so every leaf gets identical contents. flush_buffer
             // (disk + shared metadata) stays serial here.
-            for (uint32_t c = 0; c < k_root; ++c) {
+            // Gate-0d scratch (serial section): previous + fresh plane codes.
+            const uint32_t plane_nibs = ctx.plane ? plane_rank / 4 : 0;
+            std::vector<uint8_t> nibs_prev(plane_nibs), nibs_fresh(plane_nibs);
+            for (uint32_t p = 0; p < n_parts; ++p) {
                 for (uint32_t t = 0; t < n_threads; ++t) {
-                    const auto& tb = thread_buffers[t][c];
+                    const auto& tb = thread_buffers[t][p];
                     const uint32_t m = static_cast<uint32_t>(tb.row_ids.size());
                     if (m == 0) continue;
                     for (uint32_t j = 0; j < m; ++j) {
-                        auto& buf = buffers[c];
+                        auto& buf = buffers[p];
                         // In-build plane row: encoded under the stable
-                        // CLUSTER id (slot = this row's leaf-local index);
+                        // PARTITION id (slot = this row's leaf-local index);
                         // transfer_leaf moves the blocks to the global
                         // leaf id at flush. Same replication as v1 attach.
+                        // Gate-0d: a row that keeps its previous leaf in this
+                        // slot may carry its stored plane code instead.
+                        bool kept = false;
+                        uint32_t prev_slot = 0;
+                        if (carry_c) {
+                            ++carry->slots;
+                            kept = part_prev_leaf(p) != UINT32_MAX &&
+                                carry->prev_slot(static_cast<uint64_t>(tb.row_ids[j]),
+                                                 part_prev_leaf(p), &prev_slot);
+                        }
                         if (ctx.plane) {
-                            ctx.plane_writer.encode_staged(
-                                c,
-                                buf.staged_rows,
-                                &plane_proj[static_cast<size_t>(
-                                    tb.local_indices[j]) * plane_rank]);
+                            const float* pr = &plane_proj[static_cast<size_t>(
+                                tb.local_indices[j]) * plane_rank];
+                            bool written = false;
+                            if (kept && carry->plane) {
+                                if (carry->plane_readable && carry->prev.plane()->debug_row_nibs(
+                                        carry->plane_blob, carry->plane_len,
+                                        part_prev_leaf(p), prev_slot, nibs_prev.data())) {
+                                    ctx.plane_writer.encode_staged_nibs(p, buf.staged_rows, nibs_prev.data());
+                                    ++carry->plane_carried;
+                                    written = true;
+                                }
+                            }
+                            if (!written) {
+                                ctx.plane_writer.encode_staged(p, buf.staged_rows, pr);
+                                if (carry) ++carry->plane_reencoded;
+                            }
+                            if (kept) {
+                                // Drift measure: bits a re-encode from the
+                                // reconstruction would have flipped (same
+                                // carried basis; meaningful when the plane
+                                // header is carried, i.e. carry->plane).
+                                ++carry->kept_leaf_slots;
+                                if (static_cast<uint64_t>(tb.row_ids[j]) < carry->row_kept.size())
+                                    carry->row_kept[static_cast<size_t>(tb.row_ids[j])] = 1;
+                                if (carry->plane_readable) {
+                                    ctx.plane_writer.encode_nibs(pr, nibs_fresh.data());
+                                    uint32_t fl = 0;
+                                    for (uint32_t g = 0; g < plane_nibs; ++g)
+                                        fl += static_cast<uint32_t>(__builtin_popcount(
+                                            static_cast<unsigned>(nibs_fresh[g] ^ nibs_prev[g])));
+                                    ++carry->drift_compared;
+                                    carry->drift_bits += fl;
+                                    carry->drift_bits_total += plane_nibs * 4;
+                                    if (fl) ++carry->drift_rows_flipped;
+                                }
+                            }
+                        } else if (kept) {
+                            ++carry->kept_leaf_slots;
+                            if (static_cast<uint64_t>(tb.row_ids[j]) < carry->row_kept.size())
+                                carry->row_kept[static_cast<size_t>(tb.row_ids[j])] = 1;
                         }
                         // Incremental centroid accumulator (from raw FP16).
                         const float16_t* fv = tb.fp16_vecs.data()
@@ -2254,11 +2649,27 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
                         const uint32_t rlen =
                             static_cast<uint32_t>(rec_buf.size() - 4);
                         std::memcpy(rec_buf.data(), &rlen, 4);
-                        stage.append(c, rec_buf.data() + 4, rlen);
+                        stage.append(p, rec_buf.data() + 4, rlen);
                         ++buf.centroid_count;
                         ++buf.staged_rows;
-                        if (buf.staged_rows >= leaf_cap)
-                            flush_buffer(c);
+                        // Flush trigger: leaf capacity; in the identity arm
+                        // the previous leaf's own slot count (so each previous
+                        // leaf is refilled exactly).
+                        uint32_t trigger = leaf_cap;
+                        if (carry && carry->membership && part_prev_leaf(p) != UINT32_MAX) {
+                            const uint32_t pl = part_prev_leaf(p);
+                            const auto& ls = carry->root_to_leaves[p];
+                            // A cluster's last previous leaf, when partial,
+                            // is flushed by the final sweep in cluster order,
+                            // exactly as the previous build did (keeps global
+                            // leaf ids stable); a full one flushed at the cap
+                            // during streaming, as the previous build did too.
+                            trigger = carry->leaf_count[pl];
+                            if (n_leaves_in_cluster[p] + 1 >= ls.size() && trigger < leaf_cap)
+                                trigger = UINT32_MAX;
+                        }
+                        if (buf.staged_rows >= trigger)
+                            flush_buffer(p);
                     }
                 }
             }
@@ -2284,7 +2695,7 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
             }
         }
     }
-    for (uint32_t c = 0; c < k_root; ++c) flush_buffer(c);
+    for (uint32_t p = 0; p < n_parts; ++p) flush_buffer(p);
     // All leaves are flushed — reclaim the stage file now (the destructor
     // would also unlink it, but doing it here frees the space immediately
     // and makes the success path explicit).
@@ -2303,6 +2714,31 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
                  std::chrono::duration<double>(
                      std::chrono::steady_clock::now() - t_stream).count());
     ctx.metrics.stop(m_stream);
+    if (carry) {
+        // Gate-0d accounting. "plane rows" = leaf slots (closure replicas
+        // carry one plane row per copy). Percentages are of all slots unless
+        // stated; rows_kept is of the n distinct rows.
+        uint64_t rows_kept = 0;
+        for (uint8_t f : carry->row_kept) rows_kept += f;
+        const auto spct = [&](uint64_t x) {
+            return carry->slots ? 100.0 * static_cast<double>(x) / static_cast<double>(carry->slots) : 0.0;
+        };
+        spdlog::info("[sextant] carry[stats]: slots={} kept_leaf_slots={} ({:.2f}%) "
+                     "rows_kept_leaf={} ({:.2f}%) leaves_carried={} leaves_derived={} "
+                     "plane_rows_carried={} ({:.2f}%) plane_rows_reencoded={} ({:.2f}%) "
+                     "would_flip_bits={} of {} ({:.3f}%) rows_with_flip={} of {} ({:.2f}%) "
+                     "identity_slots_checked={} identity_slot_mismatch={}",
+                     carry->slots, carry->kept_leaf_slots, spct(carry->kept_leaf_slots),
+                     rows_kept, 100.0 * rows_kept / std::max<uint64_t>(1, n),
+                     carry->carried_leaves, carry->derived_leaves,
+                     carry->plane_carried, spct(carry->plane_carried),
+                     carry->plane_reencoded, spct(carry->plane_reencoded),
+                     carry->drift_bits, carry->drift_bits_total,
+                     carry->drift_bits_total ? 100.0 * carry->drift_bits / carry->drift_bits_total : 0.0,
+                     carry->drift_rows_flipped, carry->drift_compared,
+                     carry->drift_compared ? 100.0 * carry->drift_rows_flipped / carry->drift_compared : 0.0,
+                     carry->slot_checked, carry->slot_mismatch);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -50,6 +50,8 @@ struct PlaneMeta {
     uint32_t bytes_per_vec() const;
 };
 
+class PlaneIndex;
+
 /// Build/attach side: trains basis + codebooks from the base vectors,
 /// encodes all leaves, and produces the serialized blob.
 class PlaneWriter {
@@ -67,6 +69,22 @@ public:
     /// prefix lose ~12pp containment) and the per-dim codebooks.
     /// `base` is n×dim row-major.
     void train(const float* base, uint32_t n, uint32_t dim, const Config& cfg);
+
+    /// Gate-0d routing carry: adopt a previous generation's plane HEADER
+    /// (encoding, rank, basis, mean, codebook) instead of training it, so
+    /// carried per-row codes stay valid. Call instead of train(); prepare()
+    /// and the encode_* paths behave as usual.
+    void adopt(const PlaneIndex& prev);
+
+    /// Gate-0d: the b1g code of one projected row as rank/4 nibbles (nibble
+    /// g packs the sign bits of dims 4g..4g+3) — the unit PlaneIndex::
+    /// debug_row_nibs extracts. `nibs_out` holds rank/4 bytes.
+    void encode_nibs(const float* pr, uint8_t* nibs_out) const;
+
+    /// Gate-0d: write a CARRIED row: `nibs` as extracted from the previous
+    /// generation (b1g only), into partition `cluster`'s leaf-local `slot`.
+    void encode_staged_nibs(uint32_t cluster, uint32_t slot,
+                            const uint8_t* nibs);
 
     /// Sizes per-leaf encoding state (call once after train, before any
     /// encode_member).
@@ -271,6 +289,12 @@ public:
 
     /// Diagnostics: block byte offset of a leaf (fsck cross-check).
     uint64_t leaf_block_offset(uint32_t leaf_id) const;
+    /// Gate-0d routing carry: member `slot` of leaf `leaf_id` as rank/4
+    /// nibbles (b1g; see PlaneWriter::encode_nibs). `blob` is the WHOLE v1
+    /// plane extent (IVFTreeIndex::debug_plane_extent()). Returns false for
+    /// the v2 (leaf) layout, non-b1g encodings, or an out-of-range slot.
+    bool debug_row_nibs(const uint8_t* blob, size_t blob_len,
+                        uint32_t leaf_id, uint32_t slot, uint8_t* out) const;
     /// Debug: raw block bytes for a leaf (selftest bit verification).
     const uint8_t* debug_block_ptr(uint32_t leaf_id) const {
         return blocks_ + block_off_[leaf_id];
@@ -279,6 +303,7 @@ public:
     uint32_t leaf_block_count(uint32_t leaf_id) const;
 
 private:
+    friend class PlaneWriter;  // adopt(): copies basis_t_ / mean_ / codebook_
     PlaneMeta meta_{};
     // Owned copy of the header region (see parse): basis/mean/codebook point
     // into it, so the caller's read buffer can be released after parse().

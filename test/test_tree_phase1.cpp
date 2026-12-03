@@ -665,5 +665,143 @@ TEST(TreeSource, RebuildFromTreeEqualsRebuildFromDecodedVectors) {
     std::filesystem::remove(base);
 }
 
+// ---------------------------------------------------------------------------
+// Gate-0d routing carry (`--carry-routing`): the identity arm must reproduce
+// generation 0 — same leaves, same members in the same slots, same codes,
+// same leaf→parent map, same stored centroids, same plane rows.
+// ---------------------------------------------------------------------------
+
+struct CarryFixture {
+    std::string fbin;
+    IVFTreeIndex::BuildConfig cfg;
+};
+
+static CarryFixture carry_fixture(const char* name, const char* family,
+                                  uint64_t n, uint32_t dim, uint32_t seed) {
+    CarryFixture f;
+    f.fbin = write_test_fbin(name, n, dim, /*n_clusters=*/30, seed);
+    f.cfg = IVFTreeIndex::BuildConfig{};
+    f.cfg.num_threads = 1;
+    f.cfg.leaf_capacity = 300;
+    f.cfg.params.quantizer_type = family;
+    f.cfg.plane_attach = true;           // the CLI default (b1g, blob layout)
+    f.cfg.plane_rank = 32;
+    return f;
+}
+
+static std::vector<std::vector<uint8_t>> plane_rows(const IVFTreeIndex& idx) {
+    // rank/4 nibbles per slot, every leaf (b1g + v1 layout).
+    const uint32_t nibs = idx.plane()->meta().rank / 4;
+    io::Buf blob = idx.debug_plane_extent();
+    const auto* data = reinterpret_cast<const uint8_t*>(blob.data());
+    std::vector<std::vector<uint8_t>> out;
+    for (uint32_t l = 0; l < idx.n_leaves(); ++l) {
+        const uint32_t cnt = idx.debug_leaf_count(l);
+        for (uint32_t s = 0; s < cnt; ++s) {
+            std::vector<uint8_t> r(nibs);
+            EXPECT_TRUE(idx.plane()->debug_row_nibs(data, blob.size(), l, s, r.data()));
+            out.push_back(std::move(r));
+        }
+    }
+    return out;
+}
+
+TEST(TreeSource, CarryMembershipReproducesGenerationZero) {
+    const uint64_t n = 6000;
+    const uint32_t dim = 64;
+    for (const char* family : {"scalar_shape", "local_scalar"}) {
+        SCOPED_TRACE(family);
+        const auto fx = carry_fixture("tree_carry_base.fbin", family, n, dim, /*seed=*/13);
+        const std::string dir = std::filesystem::temp_directory_path().string();
+        const std::string t0p = dir + "/tree_carry_g0.tree";
+        const std::string t5p = dir + "/tree_carry_g1_identity.tree";
+        const std::string t2p = dir + "/tree_carry_g1_nearest.tree";
+        std::filesystem::remove(t0p);
+        std::filesystem::remove(t5p);
+        std::filesystem::remove(t2p);
+        ([&] { FbinSource s(fx.fbin); IVFTreeIndex::build_streaming_pca(s, t0p, fx.cfg); }());
+        auto t0 = IVFTreeIndex::open(t0p);
+        ASSERT_TRUE(t0->has_plane());
+        ASSERT_GT(t0->n_leaves(), 3u);
+
+        // Identity arm: carried quantizer grid + carried routing + exact
+        // membership, fed from the previous tree's reconstructions.
+        {
+            auto cfg = fx.cfg;
+            cfg.anchor_quantizers = t0.get();
+            cfg.carry_routing = t0.get();
+            cfg.carry_membership = true;
+            ([&] { TreeSource s(*t0); IVFTreeIndex::build_streaming_pca(s, t5p, cfg); }());
+        }
+        auto t5 = IVFTreeIndex::open(t5p);
+        ASSERT_EQ(t0->n_leaves(), t5->n_leaves());
+        EXPECT_EQ(t0->debug_leaf_parent(), t5->debug_leaf_parent());
+        EXPECT_EQ(t0->debug_root_centroids(), t5->debug_root_centroids());
+        EXPECT_EQ(t0->debug_leaf_centroids(), t5->debug_leaf_centroids());
+        const std::vector<float> p0(t0->pca_root_centroids_view(),
+                                    t0->pca_root_centroids_view() + t0->pca_root_centroid_count_view() * t0->pca_dims_view());
+        const std::vector<float> p5(t5->pca_root_centroids_view(),
+                                    t5->pca_root_centroids_view() + t5->pca_root_centroid_count_view() * t5->pca_dims_view());
+        EXPECT_EQ(p0, p5);
+        uint64_t slots = 0, replica_code_diffs = 0;
+        for (uint32_t l = 0; l < t0->n_leaves(); ++l) {
+            const auto a = t0->debug_leaf_codes(l);
+            const auto b = t5->debug_leaf_codes(l);
+            EXPECT_EQ(a.row_ids, b.row_ids) << "leaf " << l;
+            // Codes: every slot for global-grid families. For per-leaf grids
+            // (local_scalar) the rebuild's INPUT is the lowest leaf's copy of a
+            // closure-replicated row (TreeSource / dump rule), so a replica's
+            // code under its OTHER leaf's ruler is re-encoded from a different
+            // reconstruction — the known gate-0b ambiguity, not a carry defect.
+            // Non-replica slots must still match exactly.
+            const uint32_t cs = t0->coder().code_size();
+            std::vector<uint8_t> in_other(n, 0);
+            if (std::string(family) == "local_scalar") {
+                for (uint32_t l2 = 0; l2 < t0->n_leaves(); ++l2)
+                    if (l2 != l) for (RowId r : t0->debug_leaf_row_ids(l2)) in_other[r] = 1;
+            }
+            size_t nd = 0, nd_rep = 0;
+            for (size_t i = 0; i < a.row_ids.size(); ++i) {
+                bool diff = false;
+                for (uint32_t k = 0; k < cs; ++k)
+                    diff |= a.codes[i * cs + k] != b.codes[i * cs + k];
+                if (!diff) continue;
+                ++nd;
+                nd_rep += in_other[a.row_ids[i]];
+            }
+            EXPECT_EQ(nd, nd_rep) << "leaf " << l << ": non-replica slots differ";
+            replica_code_diffs += nd_rep;
+            slots += a.row_ids.size();
+        }
+        EXPECT_GT(slots, n);  // closure replicas present
+        if (std::string(family) != "local_scalar") EXPECT_EQ(0u, replica_code_diffs);
+        EXPECT_EQ(plane_rows(*t0), plane_rows(*t5));
+
+        // Nearest-carried-leaf arm (centroids + pca + plane, re-assignment):
+        // every row is still indexed exactly once as its lowest leaf.
+        {
+            auto cfg = fx.cfg;
+            cfg.anchor_quantizers = t0.get();
+            cfg.carry_routing = t0.get();
+            cfg.carry_centroids = cfg.carry_pca = cfg.carry_plane = true;
+            ([&] { TreeSource s(*t0); IVFTreeIndex::build_streaming_pca(s, t2p, cfg); }());
+        }
+        auto t2 = IVFTreeIndex::open(t2p);
+        ASSERT_GT(t2->n_leaves(), 0u);
+        std::vector<uint8_t> seen(n, 0);
+        for (uint32_t l = 0; l < t2->n_leaves(); ++l)
+            for (RowId r : t2->debug_leaf_row_ids(l)) {
+                ASSERT_LT(r, n);
+                seen[r] = 1;
+            }
+        for (uint64_t r = 0; r < n; ++r) EXPECT_EQ(1u, seen[r]) << "row " << r;
+        EXPECT_EQ(t0->debug_root_centroids(), t2->debug_root_centroids());
+        std::filesystem::remove(t0p);
+        std::filesystem::remove(t5p);
+        std::filesystem::remove(t2p);
+        std::filesystem::remove(fx.fbin);
+    }
+}
+
 }  // namespace
 }  // namespace sextant::tree

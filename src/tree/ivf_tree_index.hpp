@@ -170,6 +170,33 @@ public:
         // (old tree's PCA space). Unmatched leaves are fitted normally.
         float anchor_max_rel_dist = 0.5f;
 
+        // Gate-0d `--carry-routing <prev.tree>`: reuse the previous
+        // generation's ROUTING state instead of re-deriving it from the build
+        // input. Must name the same tree as `anchor_quantizers` (the quantizer
+        // grid is carried too). Independent pieces, each attributable:
+        //   carry_centroids:  root-child and leaf centroids are the previous
+        //     tree's; no sample k-means, no Lloyd. Each row is re-assigned to
+        //     the NEAREST carried centroid: root children in PCA space under
+        //     the usual closure rule, then the nearest carried leaf of each
+        //     target child in original space. Leaves overflow at
+        //     leaf_capacity into re-derived (centroid = member mean) leaves.
+        //   carry_pca:        the PCA routing basis (projection rows +
+        //     mean_proj) is the previous tree's; no refit.
+        //   carry_plane:      the plane header (basis/mean/codebook) is adopted
+        //     from the previous tree and the per-row plane codes of rows that
+        //     keep their leaf are copied verbatim; rows that move are encoded
+        //     from the decoded vector. b1g + blob (v1) layout only.
+        //   carry_membership: every row keeps its previous leaf AND slot
+        //     (identity arm); implies all three above.
+        // Centroids are carried in their STORED form (inline fp16 in the
+        // nodes; PCA-space root centroids from the PCA blob). Closure
+        // epsilons are still derived from the build sample. Depth <= 2 only.
+        const IVFTreeIndex* carry_routing = nullptr;
+        bool carry_centroids = false;
+        bool carry_pca = false;
+        bool carry_plane = false;
+        bool carry_membership = false;
+
         // Gate-0c histogram-fit experiment (global scalar families).
         // `fit_histogram` (owned by the caller): fit the global quantizer from
         // per-dimension histograms of the values instead of the 20k sample.
@@ -426,6 +453,18 @@ public:
     /// Stored slot count of leaf `leaf_id` (resident header page when the
     /// tree has a plane, else one header-page read).
     uint32_t debug_leaf_count(uint32_t leaf_id) const;
+
+    // --- Gate-0d routing carry: routing-structure views (depth <= 2) ---
+
+    /// Root child i's inline FP16 centroid widened to f32 (k_root × dim).
+    std::vector<float> debug_root_centroids() const;
+    /// Leaf l's stored routing centroid (the inline FP16 centroid of its
+    /// parent node's child entry) widened to f32 (n_leaves × dim).
+    std::vector<float> debug_leaf_centroids() const;
+    /// Leaf l → position of its parent in the root's child list (depth 1:
+    /// the root child that IS the leaf; depth 2: the L2 node's index).
+    /// Empty for depth 3 (not supported by the carry path).
+    std::vector<uint32_t> debug_leaf_parent() const;
     /// Read an arbitrary page range of the tree file into a pooled buffer
     /// (page-aligned; whole pages). Diagnostics/benchmarks.
     io::Buf debug_read_pages(PageId page, uint32_t pages) const;

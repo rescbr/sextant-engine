@@ -752,6 +752,85 @@ bool IVFTreeIndex::fetch_vector(const uint8_t* leaf_ptr, uint32_t slot,
 }
 
 // ===========================================================================
+// Gate-0d routing carry: routing-structure views (resident nodes only)
+// ===========================================================================
+
+namespace {
+// Child entry `j` of internal node `nh`: its inline FP16 centroid, widened.
+void copy_child_centroid(const TreeNodeHeader* nh, uint32_t j, uint16_t dim,
+                         uint32_t summary_size, std::vector<float>& out) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(nh) + sizeof(TreeNodeHeader) +
+        static_cast<size_t>(j) * child_entry_size(dim, summary_size);
+    const auto* cent = reinterpret_cast<const float16_t*>(p + sizeof(ChildEntry));
+    for (uint16_t d = 0; d < dim; ++d) out.push_back(static_cast<float>(cent[d]));
+}
+}  // namespace
+
+std::vector<float> IVFTreeIndex::debug_root_centroids() const {
+    std::vector<float> out;
+    out.reserve(root_children_.size() * manifest_.dim);
+    for (const auto& rc : root_children_)
+        for (uint16_t d = 0; d < manifest_.dim; ++d)
+            out.push_back(static_cast<float>(rc.centroid[d]));
+    return out;
+}
+
+std::vector<float> IVFTreeIndex::debug_leaf_centroids() const {
+    std::vector<float> out;
+    if (manifest_.depth == 1) {
+        for (const auto& rc : root_children_)
+            for (uint16_t d = 0; d < manifest_.dim; ++d)
+                out.push_back(static_cast<float>(rc.centroid[d]));
+        return out;
+    }
+    if (manifest_.depth != 2) return out;
+    out.resize(static_cast<size_t>(manifest_.n_leaves) * manifest_.dim, 0.f);
+    for (uint32_t c = 0; c < root_children_.size(); ++c) {
+        const auto& rc = root_children_[c];
+        if (rc.is_leaf || rc.page == kInvalidPage) continue;
+        const auto* nh = reinterpret_cast<const TreeNodeHeader*>(node_ptr_(rc.page));
+        for (uint32_t j = 0; j < nh->n_children; ++j) {
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(nh) + sizeof(TreeNodeHeader) +
+                static_cast<size_t>(j) * child_entry_size(manifest_.dim, manifest_.summary_size);
+            const auto leaf_id = reinterpret_cast<const ChildEntry*>(p)->child_page;
+            if (leaf_id >= manifest_.n_leaves)
+                throw Error(ErrorCode::CorruptIndex,
+                            "IVFTreeIndex: L2 child leaf id out of range");
+            std::vector<float> c1;
+            copy_child_centroid(nh, j, manifest_.dim, manifest_.summary_size, c1);
+            std::copy(c1.begin(), c1.end(),
+                      out.begin() + static_cast<size_t>(leaf_id) * manifest_.dim);
+        }
+    }
+    return out;
+}
+
+std::vector<uint32_t> IVFTreeIndex::debug_leaf_parent() const {
+    std::vector<uint32_t> out;
+    if (manifest_.depth != 1 && manifest_.depth != 2) return out;
+    out.assign(manifest_.n_leaves, UINT32_MAX);
+    for (uint32_t c = 0; c < root_children_.size(); ++c) {
+        const auto& rc = root_children_[c];
+        if (manifest_.depth == 1) {
+            if (rc.is_leaf && rc.page != kInvalidPage && c < out.size()) out[c] = c;
+            continue;
+        }
+        if (rc.is_leaf || rc.page == kInvalidPage) continue;
+        const auto* nh = reinterpret_cast<const TreeNodeHeader*>(node_ptr_(rc.page));
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(nh) + sizeof(TreeNodeHeader);
+        for (uint32_t j = 0; j < nh->n_children; ++j) {
+            const auto leaf_id = reinterpret_cast<const ChildEntry*>(p)->child_page;
+            if (leaf_id >= out.size())
+                throw Error(ErrorCode::CorruptIndex,
+                            "IVFTreeIndex: L2 child leaf id out of range");
+            out[leaf_id] = c;
+            p += child_entry_size(manifest_.dim, manifest_.summary_size);
+        }
+    }
+    return out;
+}
+
+// ===========================================================================
 // Plane tail (build only): see ivf_tree_plane.cpp
 // ===========================================================================
 

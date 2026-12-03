@@ -315,6 +315,29 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
         "matched by nearest raw-space leaf centroid) instead of fitting it "
         "on this build's input. Clustering/PCA/codes still use the input.",
         false, "");
+    p.add<std::string>("carry-routing", 0,
+        "Gate-0d: previous-generation tree whose ROUTING state is reused "
+        "instead of re-derived from the build input. Must name the same tree "
+        "as --anchor-quantizers. Needs at least one piece: --carry-centroids, "
+        "--carry-pca, --carry-plane, --carry-membership.",
+        false, "");
+    p.add("carry-centroids", 0,
+        "Gate-0d piece: root-child and leaf centroids come from the previous "
+        "tree (no k-means/Lloyd); each row is re-assigned to the NEAREST "
+        "carried centroid (root child in PCA space under closure, then the "
+        "nearest carried leaf of that child in original space). Local "
+        "families: a carried leaf keeps ITS previous ruler.");
+    p.add("carry-pca", 0,
+        "Gate-0d piece: the PCA routing basis (projection + mean_proj) is "
+        "the previous tree's, no refit. Needs --carry-centroids.");
+    p.add("carry-plane", 0,
+        "Gate-0d piece: the plane header (basis/mean/codebook) is adopted "
+        "from the previous tree and rows that keep their leaf carry their "
+        "stored plane code; rows that move leaf are encoded from the decoded "
+        "vector. b1g + blob layout. Needs --carry-centroids.");
+    p.add("carry-membership", 0,
+        "Gate-0d identity arm: every row keeps its previous leaf AND slot "
+        "(flushed at the previous leaf counts). Implies all three pieces.");
     p.parse_check(argc, argv);
 
     {
@@ -419,6 +442,35 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
             cfg.anchor_quantizers = anchor_idx.get();
             std::cerr << "build-tree: anchoring quantizers to '" << ap
                       << "' (" << anchor_idx->quantizer_type() << ")\n";
+        }
+    }
+    {
+        // Gate-0d routing carry: same previous tree as the quantizer anchor.
+        const std::string cp = p.get<std::string>("carry-routing");
+        if (!cp.empty()) {
+            const std::string ap = p.get<std::string>("anchor-quantizers");
+            if (ap.empty() || cp != ap)
+                throw Error(ErrorCode::InvalidParam,
+                            "build-tree: --carry-routing must name the same tree "
+                            "as --anchor-quantizers (got '" + cp + "' vs '" + ap +
+                            "'): the quantizer grid is carried together with the "
+                            "routing state");
+            cfg.carry_routing = anchor_idx.get();
+            cfg.carry_membership = p.exist("carry-membership");
+            cfg.carry_centroids = p.exist("carry-centroids") || cfg.carry_membership;
+            cfg.carry_pca = p.exist("carry-pca") || cfg.carry_membership;
+            cfg.carry_plane = p.exist("carry-plane") || cfg.carry_membership;
+            if (!cfg.carry_centroids && !cfg.carry_pca && !cfg.carry_plane &&
+                !cfg.carry_membership)
+                throw Error(ErrorCode::InvalidParam,
+                            "build-tree: --carry-routing needs at least one of "
+                            "--carry-centroids, --carry-pca, --carry-plane, "
+                            "--carry-membership");
+            std::cerr << "build-tree: carrying routing from '" << cp
+                      << "' (centroids=" << cfg.carry_centroids
+                      << " pca=" << cfg.carry_pca
+                      << " plane=" << cfg.carry_plane
+                      << " membership=" << cfg.carry_membership << ")\n";
         }
     }
     if (p.exist("prq-nsplits"))

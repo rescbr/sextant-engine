@@ -292,6 +292,57 @@ void PlaneWriter::encode_staged(uint32_t cluster, uint32_t slot,
     encode_into_(stage_[cluster], slot, pr);
 }
 
+void PlaneWriter::adopt(const PlaneIndex& prev) {
+    const PlaneMeta& m = prev.meta_;
+    if (m.encoding != PlaneEncoding::B1G)
+        throw std::runtime_error("plane: adopt() supports the b1g encoding only");
+    meta_ = m;
+    cfg_ = Config{};
+    cfg_.encoding = m.encoding;
+    cfg_.rank = m.rank;
+    block_bytes_ = block_bytes_for(meta_);
+    // basis_t_ is [dim][rank] in both classes; the b1g codebook is one
+    // abs-mean scale per rank dim. Copied as stored (f32), so the header the
+    // writer serializes is byte-identical to the previous generation's.
+    basis_t_.assign(prev.basis_t_, prev.basis_t_ + size_t(m.dim) * m.rank);
+    mean_.assign(prev.mean_, prev.mean_ + m.dim);
+    codebook_.assign(prev.codebook_, prev.codebook_ + m.rank);
+}
+
+void PlaneWriter::encode_nibs(const float* pr, uint8_t* nibs_out) const {
+    if (meta_.encoding != PlaneEncoding::B1G)
+        throw std::runtime_error("plane: encode_nibs() is b1g only");
+    for (uint32_t g = 0; g < meta_.rank / 4; ++g) {
+        uint8_t nib = 0;
+        for (uint32_t t = 0; t < 4; ++t)
+            if (pr[4 * g + t] >= 0) nib |= static_cast<uint8_t>(1u << t);
+        nibs_out[g] = nib;
+    }
+}
+
+void PlaneWriter::encode_staged_nibs(uint32_t cluster, uint32_t slot,
+                                    const uint8_t* nibs) {
+    if (meta_.encoding != PlaneEncoding::B1G)
+        throw std::runtime_error("plane: carried rows are b1g only");
+    if (cluster >= stage_.size()) stage_.resize(cluster + 1);
+    LeafState& ls = stage_[cluster];
+    const uint32_t block = slot / kVecsPerBlock;
+    const uint32_t lane = slot % kVecsPerBlock;
+    if (ls.n_blocks <= block) {
+        ls.n_blocks = block + 1;
+        ls.blocks.resize(static_cast<size_t>(ls.n_blocks) * block_bytes_, 0);
+    }
+    uint8_t* blk = &ls.blocks[static_cast<size_t>(block) * block_bytes_];
+    const uint8_t nbi = static_cast<uint8_t>(lane % 16);
+    const bool hi = lane >= 16;
+    for (uint32_t g = 0; g < meta_.rank / 4; ++g) {
+        if (hi) blk[g * 16 + nbi] = static_cast<uint8_t>(
+            (blk[g * 16 + nbi] & 0x0Fu) | (nibs[g] << 4));
+        else    blk[g * 16 + nbi] = static_cast<uint8_t>(
+            (blk[g * 16 + nbi] & 0xF0u) | nibs[g]);
+    }
+}
+
 void PlaneWriter::encode_into_(PlaneWriter::LeafState& ls, uint32_t slot,
                                const float* pr) {
     const uint32_t block = slot / kVecsPerBlock;
@@ -977,6 +1028,24 @@ void PlaneIndex::scan_leaf_max_u8_q(uint32_t leaf_id,
 uint64_t PlaneIndex::leaf_block_offset(uint32_t leaf_id) const {
     return block_off_[leaf_id];
 }
+bool PlaneIndex::debug_row_nibs(const uint8_t* blob, size_t blob_len,
+                                uint32_t leaf_id, uint32_t slot,
+                                uint8_t* out) const {
+    if (v2_ || meta_.encoding != PlaneEncoding::B1G || !blob) return false;
+    if (leaf_id >= leaf_cnt_.size() || slot >= leaf_cnt_[leaf_id]) return false;
+    const uint64_t off = blocks_off_ + block_off_[leaf_id] +
+        static_cast<uint64_t>(slot / kVecsPerBlock) * block_bytes_;
+    if (off + block_bytes_ > blob_len) return false;
+    const uint8_t* blk = blob + off;
+    const uint8_t nbi = static_cast<uint8_t>((slot % kVecsPerBlock) % 16);
+    const bool hi = (slot % kVecsPerBlock) >= 16;
+    for (uint32_t g = 0; g < meta_.rank / 4; ++g) {
+        const uint8_t b = blk[g * 16 + nbi];
+        out[g] = hi ? static_cast<uint8_t>(b >> 4) : static_cast<uint8_t>(b & 0x0Fu);
+    }
+    return true;
+}
+
 uint32_t PlaneIndex::leaf_block_count(uint32_t leaf_id) const {
     return block_cnt_[leaf_id];
 }
