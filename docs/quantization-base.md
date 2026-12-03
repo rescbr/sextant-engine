@@ -158,6 +158,26 @@ for all families — the harness sweeps the whole tree at 1000 queries.
 Verdicts: **adopt-now / experiment / watch / reject**. Harness names in §E.
 "Ceiling" = `spike_decoded_ceiling` / `spike_bits_elbow` decoded-ranking recall.
 
+### D.0 Re-evaluation against prior measured no-gos (2026-12-03)
+
+The first pass of §D under-weighted results already in our own record.
+Re-applied, most options close:
+
+| Option | Prior evidence (ours) | Re-evaluated verdict |
+|---|---|---|
+| D.1 variance-aware bit widths | Water-filling bit allocation: marginal, per-dim variance is similar (`companding §2`). Mixed widths break the nibble stream; the kernel only stays fast for {0, 4, 8}-bit byte-aligned groups (measured, user-recalled; not in a doc). Literature agrees: ~0 at 4 b/dim. | **reject** as a 4-bit lever; **watch** only as a sub-2-bit bytes saver, behind the D.9 bytes-frontier question |
+| D.2 rotation | Spectral whitening destroys neighbour structure (30.9 % survive); PCA rotation + companding worse (rotation Gaussianises marginals, kurtosis 35.3 → ~3, and the heavy tail is what the shape law exploits) (`companding §2, §7.E`). Rotation + uniform was measured as a no-go. PC0 carries 52 % of variance and no neighbour information, so equalising variance buys nothing. | **reject**. Do not reopen without a new corpus whose spectrum is not "one DC component + flat noise" |
+| D.3(a) bit-plane / nested sign codes | RaBitQ removed 2026-08-05: sign codes are centroid-relative, so an insert that moves a centroid stalemates every code in the leaf; incompatible with a dynamic tree. Our 1-bit routing plane is a separate, append-safe structure and already provides the coarse pass. | **reject** as a storage family. The centroid-free variant (global grid, 3-bit remainder pack) needs a new kernel and only reorders I/O the sweep already reads in full at 1000-query batches |
+| D.3(b) residual second stage | PRQ ≈ PQ on L2 (avg −0.0001 recall, 3–8 % QPS tax; helps only IP at high m) (`quantizer-benchmark`). Per-leaf residual PQ: negative, k-means cannot partition Cohere (residual norm 0.55 → 0.49 from k=16 to 1024) (`companding §2`). Plus: a residual cannot be refit from codes. | **reject** for our L2 metric |
+| D.4 rate tiers / 8-bit | "i8 flat row": −24 pp @1536d; the 8-bit kernel only pays behind rerank (durable-lessons). The 8-bit representation that does work is tier 3 (SQ8 rerank codes, 0.997 ceiling) and exact rerank as a default is a dead end (≤0.2 pp, −33…−47 % QPS). "Rate tiers" = different bit widths per row/segment; in our tier model that is exactly the rerank tier: 768 B/row, carried, doubling bytes. | **reject** as a scan grid (2× bytes = 2× cold I/O at the scale where bytes are the wall). Keep tier 3 as an opt-in carried rerank representation only |
+| D.5 level laws | 25–37 % lower reconstruction error moves recall ≤ 0.07 pp (0c). Fixed concave companders, power-law, dead-zone, per-vector adaptive companding: all lost. | **deprioritise**: two-segment affine only if it is *cheaper in CPU* at equal recall, never for accuracy |
+| D.6 global grid + per-leaf affine correction | `local_scalar`: +0.07 pp recall, +50 % scan CPU, +10.6 MB/10 M; unstable under membership change. | **deprioritise** to "only if a workload shows a recall need at the 4-bit ceiling"; the stability fix (carry the correction with membership) is the part worth keeping |
+
+What survives:
+
+- **D.7 adaptation from original-domain statistics** (below): the only area with no prior no-go, and the one the "index must adapt" requirement needs.
+- **D.9 the bytes/recall frontier below 384 B** (new below): at 4 bits recall is routing-bound, so the grid's lever is not accuracy, it is **bytes at equal recall**. `companding §7.E` called this "the billion-scale economics question" and left it unmapped; raw-dim selection was proposed as an afternoon's isolated experiment and never run.
+
 ### D.1 Variance-aware bit allocation (A1)
 
 | | |
@@ -247,6 +267,16 @@ Verdicts: **adopt-now / experiment / watch / reject**. Harness names in §E.
 | SAQ / MRVQ (2509.12086, 2610.03651) | O(D) coordinate-descent encoders and second-scale PCA-scalar refits make per-segment re-encode cheap in CPU. Not needed yet: our encode is already O(D). | watch |
 | QINCo2 (2501.03078), ANNS-AMP (2606.07156), idempotent AE (2606.22304) | Neural decode / ASIC bit-serial / autoencoder manifolds: not scalar, not our kernel. | irrelevant |
 
+### D.9 Bytes/recall frontier below 384 B (raw-dim selection; fewer bits on fewer dims)
+
+| | |
+|---|---|
+| Mechanism | Keep the k highest-discrimination raw dimensions (no rotation), drop the tail; or spend more bits on fewer dims (`companding §7.E–F`). Rank reduction after rotation is the literature's version (LeanVec: 160 B alone reaches R@10 < 0.90, so dimensions alone are not enough [L, 2312.16335]); raw-dim selection keeps the heavy-tailed marginals that the shape law exploits. |
+| Why it is the right lever | At 4 bits, 25–37 % reconstruction-error differences move recall ≤ 0.07 pp [M, 0c]: the grid cannot buy recall. It can buy **bytes**, and at 1 B rows cold NVMe is the wall: a 256 B code that holds recall would be ~1.5× fewer leaf bytes per sweep. The 4-bit → 8-bit frontier and the 384 B → 256 B frontier are the two ends of the same curve, currently unmapped on cohere10m (`companding §7.F` asked for the 8-bit ceiling first; still not measured). |
+| Carried state | Selection is a function of per-dimension statistics (discrimination / variance / histogram) of originals ⇒ separable, refit-exact. Codes of dropped dims are simply absent; re-encode from codes stays exact. No new per-row field. Dimension set is lineage metadata (changing it = full re-encode from reconstructions = D.7's one-shot bound). |
+| Risks / dead end if | The 4-bit decoded ceiling (0.92–0.95) collapses when any meaningful share of dims is dropped; "discrimination" is not predictable from variance (PC0 has all the variance and no information). |
+| Verdict | **experiment — the highest-leverage grid experiment that is still open.** First: `spike_decoded_ceiling` recall vs bytes for raw-dim selection k ∈ {768, 640, 512, 384, 256} at 4 bits, and 4/5/6/8-bit uniform on full dims, on cohere10m then arxiv1m. |
+
 ---
 
 ## E. Ranked plan
@@ -258,14 +288,15 @@ kurtosis 1.0 vs 35.3 [M, companding §1]). Costs are box-hours on the 9950X,
 
 | # | Experiment | Hypothesis | Harness | Success criterion | Cost |
 |---|---|---|---|---|---|
-| 1 | **Stats profile + flip-rate audit** (gate for D.1, D.2, D.5) | Cohere's per-leaf sign-entropy gap and σ spread predict whether rotation or allocation can help. | Offline: per-dim H_sign, CV(σ), eigenvalue profile (top 64) of cohere10m and arxiv1m leaves; flips of `scalar_shape` int4 codes on a fixed 100 k-row candidate pool with exact neighbours (method of 2609.09854). | Deliver baseline flip rate (lit: 2.1 % all / 10.1 % hardest fifth at int4). **Gate:** rotation is only worth E4 if 1−H_sign is small on our corpus; allocation is only worth it if eigenvalues decay beyond PC0. | hours |
-| 2 | **One-shot re-encode bound** (D.7) | Re-encoding 4-bit reconstructions once against a histogram-fitted grid costs ≤ the (Δ₁+Δ₂)/2 bound, once, with no further drift once anchored. | Gate-0-style chain on the 1 M subset: gen0 from originals → `build(decode, anchored)`; then a *new* grid fitted from the 10 M originals histogram (as `D_shape_h64`) → re-encode → 3 more anchored generations. Score recon L2² vs original, flips vs the gen-0 result set, recall. | L2² after the one-shot ≤ 2× gen 0 and constant afterwards; recall within ±0.1 pp of the carried-routing reference (A4) once routing is carried. If L2² grows in later generations, anchoring after a grid change is broken. | ~1 day (5 builds + dumps) |
-| 3 | **Bits elbow at 8 bits** (D.3, D.4; `companding §7.F`) | The 8-bit ceiling bounds every 4-bit grid variant. | `spike_bits_elbow` / `spike_decoded_ceiling` on cohere10m sample: decoded-ranking recall@10 for uniform 4, 5, 6, 8 bits; 4-bit + 4-bit residual; 4-bit + exact norm. | A frontier in recall vs bits. If 8-bit ≈ 4-bit + 0.5 pp, stop all grid-policy work (D.1, D.2, D.5); if ≥ +3 pp, the 8-bit tier / residual plane is the lever. | hours |
-| 4 | **Rotation ceiling** (D.2) — conditional on E1 | Random / PCA rotation + uniform 16 levels ≥ `scalar_shape` on flips and ceiling recall at 384 B. | `spike_rotation` ceiling on cohere10m and arxiv1m samples; score flips and ceiling recall, not MSE. | Ceiling +≥ 1 pp **and** flips not worse on the hard fifth. Otherwise reject for 4-bit. | hours–1 day |
-| 5 | **Two-segment / per-leaf shape law** (D.5) + **per-leaf affine correction in segments** (D.6) | An affine or 16-entry-shape law fitted per leaf from a histogram recovers part of the 1.33–1.59× MSE gap at the shape kernel's speed; with membership carried it is a fixed point. | Ceiling of per-leaf shape vs global shape; scalar-kernel microbench vs `coder_util.hpp` (rule: odd+even block counts, varied nibbles); then gate-0 chain with `--carry-membership` for 3 generations at 10 M. | Recon −≥ 15 % at ≤ 1.1× kernel cycles; recon L2² constant over 3 generations; recall not worse than A4. | 1–2 days |
+| 1 | **Bytes/recall frontier** (D.9 + 8-bit ceiling) | The grid cannot buy recall at 4 bits but can buy bytes: there is a point below 384 B/row with recall within noise of today's. | `spike_decoded_ceiling` / `spike_bits_elbow` on a cohere10m sample: raw-dim selection k ∈ {768, 640, 512, 384, 256} at 4 bits (selection by per-dim discrimination measured against exact neighbours, not variance); full-dim 4/5/6/8-bit uniform and `scalar_shape`; then arxiv1m. | A recall-vs-bytes curve. If no k < 768 is within 0.3 pp of 384 B → close D.9 and D.5 for good. If 8-bit ≈ 4-bit + ≤0.5 pp → all accuracy work on the grid stops. | hours |
+| 2 | **Adaptation machinery + one-shot re-encode bound** (D.7) | Refit from originals' histograms and re-encode once against the new grid is bounded and then anchored; drift detection on ingest histograms works. | 1 M chain: gen0 → anchored gen; then refit grid from a shifted histogram (simulated drift), re-encode, 3 more anchored generations; QuantTree χ² on an ingest stream with an injected shift. Score recon L2², flips vs gen-0 result set, recall. | Error after the one-shot ≤ (Δ₁+Δ₂)/2 per dim and flat afterwards; trigger fires within one window of the shift with few false alarms. | 1 day |
+| 3 | **Moments-based PCA refit** (D.7) | A PCA basis refit from `(n, Σx, Σxxᵀ)` of originals equals a from-originals refit, and carrying it loses nothing. | Gate-0d style rebuild at 10 M with the basis from moments; compare to A3/A4. | Recall within noise of A4 (0.9833 at f=0.1). Storage of moments per segment bounded (or Frequent Directions). | 1–2 days |
+| 4 | **Flip-rate audit** (method, P8) | Baseline flip rate of `scalar_shape` int4 on cohere10m with exact neighbours. | Method of 2609.09854 on a 100 k-row candidate pool. | A baseline number (lit: 2.1 % all, 10.1 % hardest fifth at int4) to judge every later variant. | hours |
+| 5 | **Per-leaf affine correction inside segments** (D.6) — only if a workload needs recall above the 4-bit ceiling | With membership carried it is a fixed point. | 3+ generations at 10 M with `--carry-membership`. | No drift; recall +≤0.1 pp for +50 % scan CPU. | 1 day |
 
-Not scheduled: D.1 at 4 b/dim (expected ≤ 0), plane-split layout (needs E3 to
-show a 1-bit prune is worth a second store), GPTQ feedback.
+Closed by prior no-gos (D.0): D.1 at 4 b/dim, D.2 rotation, D.3(a) sign/bit-plane
+store, D.3(b) residual stage, D.4 rate tiers as a scan grid. Not scheduled:
+GPTQ feedback.
 
 ---
 
@@ -291,6 +322,9 @@ plus the literature's negative results relevant to the grid.
 | Non-affine level tables as a storage family without a fast scan | 5.0× QPS [M, 0c] |
 | Rotation at 2 bits on Cohere-like corpora | flips 5.83 → 8.81 %, recall 95.7 → 88.7 % [L, 2609.09854] |
 | Rank reduction as an accuracy lever | LeanVec 160 B: R@10 < 0.90 alone [L] |
+| Mixed bit widths outside {0, 4, 8} in byte-aligned groups | nibble kernel loses more than allocation gains (measured, user-recalled) |
+| Residual stage on L2 (PRQ, per-leaf residual PQ) | −0.0001 recall for 3–8 % QPS [M, quantizer-benchmark]; k-means cannot partition Cohere [M, companding §2] |
+| 8-bit / i8 as the scan grid; rate tiers | i8 flat row −24 pp @1536d; as a tier it is 2× bytes; exact rerank default ≤0.2 pp for −33…−47 % QPS [M] |
 
 ---
 
