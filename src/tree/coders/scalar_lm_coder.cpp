@@ -95,6 +95,23 @@ void ScalarLmCoder::train(const float* sample, uint32_t n) {
     }
 }
 
+bool ScalarLmCoder::train_from_histogram(const MarginalHistogram& h) {
+    switch (policy_) {
+        case LevelPolicy::Shape:
+            quantizer_->train_shape_from_histogram(h);
+            break;
+        case LevelPolicy::LloydMax:
+            quantizer_->train_from_histogram(h);
+            break;
+        default:
+            // scalar_uniform's σ-ruler needs mean/variance, which a
+            // two-moment accumulation would give — not wired (not a
+            // candidate for the codes-only regime).
+            return false;
+    }
+    return true;
+}
+
 bool ScalarLmCoder::serialize_global(std::vector<uint8_t>& out) const {
     quantizer_->serialize(out);
     return true;
@@ -147,6 +164,58 @@ uint64_t ScalarLmCoder::flush_leaf(const LeafFlushInput& in,
     }
     return scalar_rowids_offset(in.summary_size, in.count, cs,
                                 params_.has_ip_bias);
+}
+
+// --- gate-0b: encode(decode(c)) idempotency + global-grid anchoring ---
+
+void ScalarLmCoder::encode_with_leaf(const uint8_t*, const float* vec,
+                                     uint8_t* code_out) const {
+    // The grid is GLOBAL (one level table per tree), so the leaf plays no
+    // role: this is exactly the build's encode() path.
+    quantizer_->encode(vec, code_out);
+}
+
+float ScalarLmCoder::roundtrip_margin(const uint8_t*, const uint8_t* before,
+                                      const uint8_t* after,
+                                      const float* vec) const {
+    // Per dim d the decoded coordinate IS a level value; the distance to the
+    // nearest boundary that would flip its code is |level - boundary|. For
+    // scalar_shape the levels are rebuilt from (lo, step, f), so the decoded
+    // value need not be bit-identical to levels_[d*K+c] — report the
+    // smallest |vec[d] - bounds[d][i]| over the dims whose nibble changed.
+    const uint32_t K = quantizer_->K();
+    const uint16_t dim = params_.dim;
+    const bool b4 = quantizer_->bits() == 4;
+    const float* bd = quantizer_->bounds();
+    float best = 0.f;
+    for (uint16_t d = 0; d < dim; ++d) {
+        const uint32_t cb = b4 ? ((d % 2 == 0) ? (before[d / 2] & 0xF)
+                                               : (before[d / 2] >> 4))
+                               : before[d];
+        const uint32_t ca = b4 ? ((d % 2 == 0) ? (after[d / 2] & 0xF)
+                                               : (after[d / 2] >> 4))
+                               : after[d];
+        if (cb == ca) continue;
+        // Nearest boundary to the decoded coordinate among the two that
+        // bracket the ORIGINAL code's level.
+        const float* bdd = bd + static_cast<size_t>(d) * (K - 1);
+        float m = std::numeric_limits<float>::max();
+        if (cb > 0) m = std::min(m, std::fabs(vec[d] - bdd[cb - 1]));
+        if (cb < K - 1) m = std::min(m, std::fabs(vec[d] - bdd[cb]));
+        best = std::max(best, m == std::numeric_limits<float>::max() ? 0.f : m);
+    }
+    return best;
+}
+
+bool ScalarLmCoder::anchor_global_quantizer(const LeafCoder& prev) {
+    const auto* p = dynamic_cast<const ScalarLmCoder*>(&prev);
+    if (!p || p->quantizer_->K() != quantizer_->K() ||
+        p->params_.dim != params_.dim)
+        return false;
+    std::vector<uint8_t> blob;
+    p->quantizer_->serialize(blob);
+    quantizer_->deserialize(blob.data(), blob.size());
+    return true;
 }
 
 std::unique_ptr<ScanSetup> ScalarLmCoder::scan_setup(const float* query) {

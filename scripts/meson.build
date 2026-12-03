@@ -171,6 +171,15 @@ spike_bits_elbow = executable('spike_bits_elbow',
     install: false,
 )
 
+# Gate-0c: decoded-ranking ceiling of a BUILT tree (replays it through
+# TreeSource; needs the source adapters for tree_source.hpp).
+spike_decoded_ceiling = executable('spike_decoded_ceiling',
+    'spike_decoded_ceiling.cpp',
+    include_directories: [engine_inc, src_inc, sources_inc, third_party_inc],
+    dependencies: [sextant_dep, sextant_sources_dep],
+    install: false,
+)
+
 sched_transition = executable('sched_transition',
     'sched_transition.cpp',
     include_directories: [engine_inc, src_inc, third_party_inc],
@@ -203,5 +212,12 @@ bench_expand = executable('bench_expand',
     'bench_expand.cpp',
     include_directories: [engine_inc, src_inc, third_party_inc],
     dependencies: [sextant_dep],
+    install: false,
+)
+
+# P0 of the NVMe access-layer plan: O_DIRECT preadv microbenchmark + cache
+# bypass verification harness (raw syscalls, no engine code).
+bench_direct_io = executable('bench_direct_io',
+    'bench_direct_io.cpp',
     install: false,
 )

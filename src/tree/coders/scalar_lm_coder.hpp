@@ -42,12 +42,19 @@ public:
     uint32_t code_size() const override;
 
     void train(const float* sample, uint32_t n) override;
+    bool train_from_histogram(const MarginalHistogram& h) override;
     void set_train_threads(uint32_t t) override;
     bool serialize_global(std::vector<uint8_t>& out) const override;
     bool deserialize_global(const uint8_t* data, uint64_t size) override;
     void encode(const float* vec, uint8_t* code_out,
                 float* ip_bias_out) override;
     uint64_t flush_leaf(const LeafFlushInput& in, uint8_t* leaf_out) override;
+    void encode_with_leaf(const uint8_t* leaf, const float* vec,
+                          uint8_t* code_out) const override;
+    float roundtrip_margin(const uint8_t* leaf, const uint8_t* code_before,
+                           const uint8_t* code_after,
+                           const float* vec) const override;
+    bool anchor_global_quantizer(const LeafCoder& prev) override;
 
     std::unique_ptr<ScanSetup> scan_setup(const float* query) override;
     bool per_leaf_setup() const override { return false; }

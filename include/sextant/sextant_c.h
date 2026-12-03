@@ -137,13 +137,12 @@ typedef struct sextant_search_opts {
 
 sextant_search_opts sextant_default_search_opts(void);
 
-/// Open a built tree (mmap, read-only). NULL on failure.
-/// `leaf_cache_bytes` / `plane_cache_bytes` size engine-owned W-TinyLFU
-/// caches for the search path (0 = off, the default): leaf extents and
-/// routing planes are served from a DRAM-budgeted cache (pread fill,
-/// mmap fallback on admission rejection) instead of the mmap. Never
-/// slower than mmap at any size; pays off when the hot leaf set fits
-/// (repeated-query workloads).
+/// Open a built tree (direct I/O, read-only; the file is never mmapped).
+/// NULL on failure (including filesystems that reject O_DIRECT).
+/// `leaf_cache_bytes` sizes the engine-owned W-TinyLFU leaf cache (0 =
+/// off): extents are served from a DRAM-budgeted cache (one direct read
+/// on miss) instead of a per-query scratch buffer. `plane_cache_bytes`
+/// is accepted and ignored. Pays off when the hot leaf set fits.
 void* sextant_open_index(const char* path, uint64_t leaf_cache_bytes,
                          uint64_t plane_cache_bytes, char* err, size_t err_len);
 void sextant_close_index(void* index);
@@ -154,7 +153,8 @@ uint32_t sextant_index_dim(const void* index);
 /// -1 on bad arguments. Every openable tree has a UUID (manifests without
 /// one fail at open).
 int32_t sextant_index_uuid(const void* index, char* out, size_t out_len);
-uint64_t sextant_index_live_count(void* index); ///< requires mutable open
+/// Logical row count (manifest n_vectors). Rows indexed, not leaf slots.
+uint64_t sextant_index_live_count(void* index);
 
 /// Single-query search. Writes up to `k` (row_id, dist) pairs, ascending
 /// distance. Returns the number of results written, or a negative error.
@@ -299,11 +299,11 @@ int32_t sextant_search_filtered(void* index, const float* query,
 
 /// Single-query filtered search with payload locations. In addition to the
 /// sextant_search_filtered contract, writes the leaf location of every
-/// result: out_leaf_ptrs[i] is an OPAQUE pointer into the index mmap,
-/// out_slots[i] its slot; both are consumed by sextant_fetch_payload() /
-/// sextant_fetch_vector(). Locations stay valid until sextant_close_index()
-/// (read-only handles never mutate). Arrays are caller-allocated
-/// (out_capacity entries); pass NULL for either to skip them.
+/// result: out_leaf_ptrs[i] / out_slots[i]. BROKEN pending segmented
+/// storage / ABI v2: the pointers are always NULL (leaf extents live in
+/// released buffers, nothing outlives the search); sextant_fetch_payload
+/// returns 0. Arrays are caller-allocated (out_capacity entries); pass
+/// NULL for either to skip them.
 int32_t sextant_search2(void* index, const float* query,
                         const sextant_search_opts* opts,
                         const sextant_predicate* preds, uint32_t n_preds,

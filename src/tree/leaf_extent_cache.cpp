@@ -2,7 +2,7 @@
 
 /// @file leaf_extent_cache.cpp — see header for the design notes.
 
-#include "storage/frequency_sketch.hpp"
+#include "tree/frequency_sketch.hpp"
 
 #include <sextant/error.hpp>
 
@@ -198,8 +198,8 @@ void LeafExtentCache::List::move_to_mru(Entry* e, List& l) {
 // --- Construction ------------------------------------------------------------
 
 LeafExtentCache::LeafExtentCache(uint64_t capacity_bytes, uint32_t num_shards,
-                                 int fd, uint32_t window_pct)
-    : capacity_bytes_(capacity_bytes), fd_(fd) {
+                                  LeafFiller& filler, uint32_t window_pct)
+    : capacity_bytes_(capacity_bytes), filler_(filler) {
     if (num_shards == 0) num_shards = 1;
     if (window_pct == 0) window_pct = 1;
     if (window_pct > 90) window_pct = 90;
@@ -250,33 +250,16 @@ LeafExtentCache::Entry* LeafExtentCache::new_entry(Shard& s, PageId page,
         e->data = s.acquire_buf(size);
     }
     e->buf_cap = size;  // pool buffers are reused at their original capacity
-    const off_t off = static_cast<off_t>(page) * kPageSize;
-    size_t done = 0;
-    while (done < size) {
-        const ssize_t r = ::pread(fd_, e->data + done, size - done,
-                                  off + static_cast<off_t>(done));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            {
-                ScopedWriteLock lock(s.mu);
-                s.release_buf(e->data, e->buf_cap);
-            }
-            delete e;
-            throw Error(ErrorCode::IoError,
-                        "LeafExtentCache: pread failed at page " +
-                            std::to_string(page) + ": " + std::strerror(errno));
+    try {
+        filler_.fill_leaf(static_cast<uint64_t>(page) * kPageSize,
+                          static_cast<uint32_t>(size), e->data);
+    } catch (...) {
+        {
+            ScopedWriteLock lock(s.mu);
+            s.release_buf(e->data, e->buf_cap);
         }
-        if (r == 0) {
-            {
-                ScopedWriteLock lock(s.mu);
-                s.release_buf(e->data, e->buf_cap);
-            }
-            delete e;
-            throw Error(ErrorCode::IoError,
-                        "LeafExtentCache: short pread at page " +
-                            std::to_string(page));
-        }
-        done += static_cast<size_t>(r);
+        delete e;
+        throw;
     }
     return e;
 }
@@ -358,9 +341,9 @@ void LeafExtentCache::hit_locked(Shard& s, Entry* e, PageId page) {
 }
 
 const uint8_t* LeafExtentCache::pin(PageId page, uint32_t pages, Handle& h,
-                                    const uint8_t* fallback, bool* was_hit,
-                                    uint64_t* filled_bytes,
-                                    const PageId* aliases, uint32_t n_aliases) {
+                                     bool* was_hit,
+                                     uint64_t* filled_bytes,
+                                     const PageId* aliases, uint32_t n_aliases) {
     h.entry = nullptr;
     if (was_hit) *was_hit = false;
     if (filled_bytes) *filled_bytes = 0;
@@ -443,16 +426,14 @@ const uint8_t* LeafExtentCache::pin(PageId page, uint32_t pages, Handle& h,
     }
 
     // --- Admission BEFORE fill (2026-09-13 perf profile) ---
-    // At sub-residency, ~30% of all cycles were pread fills (kernel
-    // _copy_to_iter + filemap lookups) of extents evicted before reuse —
-    // copying out of the very page cache the zero-copy fallback reads
-    // anyway (per-query zipf: 140 QPS mmap vs 73 QPS cached at 61% hit).
     // Gate the fill on the SAME TinyLFU logic that would admit the entry
     // at eviction: fill only when main has room, or when the candidate's
     // sketch frequency strictly beats the current probation-LRU victim.
-    // Rejected extents serve from the caller's fallback (mmap) at zero
-    // fill cost; the sketch still counts the access, so an extent that
-    // heats up wins its next contest.
+    // A refused extent is NOT read here: pin() returns nullptr and the
+    // caller serves the access from its own scratch buffer (one direct
+    // read, not cached); the sketch still counts the access, so an extent
+    // that heats up wins its next contest. Extents that could never be
+    // cached (larger than the shard) are refused the same way.
     misses_.fetch_add(1, std::memory_order_relaxed);
     {
         // Heuristic gate: sketch ops are atomic and the list walk is a
@@ -476,14 +457,18 @@ const uint8_t* LeafExtentCache::pin(PageId page, uint32_t pages, Handle& h,
             if (!beats) {
                 rejections_.fetch_add(1, std::memory_order_relaxed);
                 if (gated) stripe.unlock();
-                return fallback;
+                return nullptr;
             }
+        }
+        if (want > s.max_window_bytes + s.max_main_bytes) {
+            rejections_.fetch_add(1, std::memory_order_relaxed);
+            if (gated) stripe.unlock();
+            return nullptr;  // can never be cached
         }
     }
 
-    // Fill holding ONLY the stripe (pread latency must not serialize a
-    // shard). A fill that is later refused is NOT wasted I/O — it warmed
-    // the page cache that the fallback (mmap) read will hit.
+    // Fill holding ONLY the stripe (read latency must not serialize a
+    // shard).
     Entry* e = new_entry(s, page, pages);
     bytes_filled_.fetch_add(e->size, std::memory_order_relaxed);
     if (filled_bytes) *filled_bytes = e->size;
@@ -514,15 +499,6 @@ const uint8_t* LeafExtentCache::pin(PageId page, uint32_t pages, Handle& h,
             // Fall through: insert ours (emplace for `page` no-ops while
             // the short incumbent holds the key; ours still serves THIS
             // caller and ages out via eviction).
-        }
-
-        // Too big to ever cache → serve from the fallback.
-        if (e->size > s.max_window_bytes + s.max_main_bytes) {
-            rejections_.fetch_add(1, std::memory_order_relaxed);
-            h.entry = nullptr;
-            drop_filled(e);
-            if (gated) stripe.unlock();
-            return fallback;
         }
 
         // The caller holds a pin from here on: refs must be 1 BEFORE the

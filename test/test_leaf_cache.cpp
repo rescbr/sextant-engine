@@ -1,21 +1,22 @@
 // Unit + integration tests for the tree-path LeafExtentCache (W-TinyLFU,
 // variable-size leaf extents, refcount + deferred free).
 //
-// Unit tests pread from a real temp file (the cache's own fill path — no
-// mocks). Integration tests build a small IVF tree via build_streaming_pca
+// Unit tests fill from a real temp file through the access layer (a
+// LeafFiller over sextant::io, like the index) — no mocks. Integration tests build a small IVF tree via build_streaming_pca
 // and search with the cache on, checking hit accounting, result parity with
-// the cache-off path, and invalidation across insert_batch.
+// the cache-off path. (No mutation API remains on the index.)
 
 #include <gtest/gtest.h>
 
-#include "tree/ivf_tree_mutate.hpp"
+#include "tree/ivf_tree_index.hpp"
+
 #include "tree/leaf_extent_cache.hpp"
+#include "io/io_test_util.hpp"
 
 #include <sextant/vector_source.hpp>
 #include "fbin_source.hpp"
 
 #include <fcntl.h>
-#include <sys/mman.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -42,11 +43,9 @@ struct TempPageFile {
     int fd = -1;
 
     explicit TempPageFile(uint32_t n_pages) {
-        path = (std::filesystem::temp_directory_path() /
-                ("leaf_cache_test_" +
-                 std::to_string(::getpid()) + "_" +
-                 std::to_string(reinterpret_cast<uintptr_t>(this)) + ".bin"))
-                    .string();
+        path = io_test::direct_dir() + "/leaf_cache_test_" +
+               std::to_string(::getpid()) + "_" +
+               std::to_string(reinterpret_cast<uintptr_t>(this)) + ".bin";
         std::vector<uint8_t> buf(n_pages * kPageSize);
         for (uint32_t p = 0; p < n_pages; ++p)
             std::memset(buf.data() + p * kPageSize, static_cast<int>(p & 0xFF),
@@ -72,43 +71,68 @@ struct TempPageFile {
     }
 };
 
-LeafExtentCache::Handle pin_ok(LeafExtentCache& c, int fd, PageId page,
-                               uint32_t pages, const uint8_t** out) {
-    // Since admission-before-fill (2026-09-13), a pin under eviction
-    // pressure can be REJECTED and returns the fallback pointer instead
-    // of filling. Unit tests verify CONTENT either way, so provide the
-    // same fallback the integration paths use: a mapping of the file.
-    LeafExtentCache::Handle h;
-    thread_local std::unordered_map<int, const uint8_t*> maps;
-    auto it = maps.find(fd);
-    if (it == maps.end()) {
-        struct stat st;
-        ::fstat(fd, &st);
-        void* m = ::mmap(nullptr, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-        if (m == MAP_FAILED) { perror("test mmap"); abort(); }
-        it = maps.emplace(fd, static_cast<const uint8_t*>(m)).first;
+/// The cache's byte source, as in the index: one direct read per fill.
+struct TestFiller : sextant::tree::LeafFiller {
+    std::unique_ptr<sextant::io::Engine> engine;
+    explicit TestFiller(const std::string& path)
+        : engine(sextant::io::open_engine(path, sextant::io::OpenMode::ReadOnly)) {}
+    void fill_leaf(uint64_t off, uint32_t bytes, uint8_t* dst) override {
+        sextant::io::Buf b = engine->pool().allocate(bytes);
+        std::vector<sextant::io::ReadReq> reqs{
+            {off, bytes, &b}};
+        engine->submit(reqs);
+        std::vector<sextant::io::ReadDone> done(1);
+        size_t got = 0;
+        while (got < 1 && engine->reap(1, std::span(done.data(), 1)) > 0) ++got;
+        engine->wait_all();
+        ASSERT_EQ(got, 1u);
+        std::memcpy(dst, b.data(), bytes);
+        b.unpin();
+        engine->pool().quiesce();
     }
-    *out = c.pin(page, pages, h, it->second +
-                 static_cast<uint64_t>(page) * kPageSize);
+    std::vector<uint8_t> read(PageId page, uint32_t pages) {
+        std::vector<uint8_t> out(static_cast<size_t>(pages) * kPageSize);
+        fill_leaf(page * kPageSize, pages * kPageSize, out.data());
+        return out;
+    }
+};
+
+/// Pin and verify CONTENT either way: a cache pin, or (admission refused
+/// before the fill) a direct read into a thread-local buffer with a null
+/// handle — exactly what the search path does with a refused pin.
+LeafExtentCache::Handle pin_ok(LeafExtentCache& c, TestFiller& filler,
+                               PageId page, uint32_t pages,
+                               const uint8_t** out) {
+    LeafExtentCache::Handle h;
+    *out = c.pin(page, pages, h);
+    if (!*out) {
+        thread_local std::vector<uint8_t> scratch;
+        scratch = filler.read(page, pages);
+        *out = scratch.data();
+    }
     return h;
 }
 
 }  // namespace
 
 // ---------------------------------------------------------------------------
+// Hit/miss accounting}  // namespace
+
+// ---------------------------------------------------------------------------
 // Hit/miss accounting + correct data.
 // ---------------------------------------------------------------------------
 TEST(LeafExtentCache, HitMissCountersAndData) {
     TempPageFile tf(200);
-    LeafExtentCache cache(64ull << 20, 4, tf.fd);
+    TestFiller filler(tf.path);
+    LeafExtentCache cache(64ull << 20, 4, filler);
     cache.set_expected_entries(64);
 
     const uint8_t* p = nullptr;
-    auto h = pin_ok(cache, tf.fd, 10, kExtentPages, &p);
+    auto h = pin_ok(cache, filler, 10, kExtentPages, &p);
     TempPageFile::expect_page(p, 10, kExtentPages);
     cache.unpin(h);
 
-    h = pin_ok(cache, tf.fd, 10, kExtentPages, &p);
+    h = pin_ok(cache, filler, 10, kExtentPages, &p);
     TempPageFile::expect_page(p, 10, kExtentPages);
     cache.unpin(h);
 
@@ -127,17 +151,18 @@ TEST(LeafExtentCache, PinnedEntrySurvivesEviction) {
     // A's eviction, and verify A's buffer is still readable and correct.
     const uint64_t cap = 2 * kExtentPages * kPageSize + kPageSize;
     TempPageFile tf(2000);
-    LeafExtentCache cache(cap, 1, tf.fd);
+    TestFiller filler(tf.path);
+    LeafExtentCache cache(cap, 1, filler);
     cache.set_expected_entries(16);
 
     const uint8_t* pa = nullptr;
-    auto ha = pin_ok(cache, tf.fd, 100, kExtentPages, &pa);
+    auto ha = pin_ok(cache, filler, 100, kExtentPages, &pa);
     // Fill past capacity with distinct extents. With strict-> admission the
     // one-timer scan TIES against pinned A and must not evict it (that's the
     // fix — ties keep the incumbent); older `>=` semantics evicted it.
     for (PageId pg = 200; pg < 240; pg += kExtentPages) {
         const uint8_t* px = nullptr;
-        auto hx = pin_ok(cache, tf.fd, pg, kExtentPages, &px);
+        auto hx = pin_ok(cache, filler, pg, kExtentPages, &px);
         cache.unpin(hx);
     }
     // Whether A is still linked or evicted-but-pinned, its data must be
@@ -146,7 +171,7 @@ TEST(LeafExtentCache, PinnedEntrySurvivesEviction) {
     cache.unpin(ha);
 
     const uint8_t* p2 = nullptr;
-    auto h2 = pin_ok(cache, tf.fd, 100, kExtentPages, &p2);
+    auto h2 = pin_ok(cache, filler, 100, kExtentPages, &p2);
     TempPageFile::expect_page(p2, 100, kExtentPages);
     cache.unpin(h2);
 }
@@ -158,19 +183,20 @@ TEST(LeafExtentCache, PinnedEntrySurvivesEviction) {
 TEST(LeafExtentCache, TinyLfuProtectsHotEntry) {
     const uint64_t cap = 3 * kExtentPages * kPageSize + kPageSize;
     TempPageFile tf(5000);
-    LeafExtentCache cache(cap, 1, tf.fd);
+    TestFiller filler(tf.path);
+    LeafExtentCache cache(cap, 1, filler);
     cache.set_expected_entries(32);
 
     // Warm the hot entry's frequency.
     for (int i = 0; i < 8; ++i) {
         const uint8_t* p = nullptr;
-        auto h = pin_ok(cache, tf.fd, 42 * kExtentPages, kExtentPages, &p);
+        auto h = pin_ok(cache, filler, 42 * kExtentPages, kExtentPages, &p);
         cache.unpin(h);
     }
     // Scan of one-timers, 3x the capacity.
     for (PageId pg = 1000; pg < 1000 + 9 * kExtentPages; pg += kExtentPages) {
         const uint8_t* p = nullptr;
-        auto h = pin_ok(cache, tf.fd, pg, kExtentPages, &p);
+        auto h = pin_ok(cache, filler, pg, kExtentPages, &p);
         cache.unpin(h);
     }
     EXPECT_TRUE(cache.contains(42 * kExtentPages))
@@ -182,12 +208,11 @@ TEST(LeafExtentCache, TinyLfuProtectsHotEntry) {
 // ---------------------------------------------------------------------------
 TEST(LeafExtentCache, OversizedExtentIsTransient) {
     TempPageFile tf(64);
-    LeafExtentCache cache(kPageSize, 1, tf.fd);  // 1 page total capacity
-    static const uint8_t sentinel = 0xAB;
-    const uint8_t* fb = &sentinel;
+    TestFiller filler(tf.path);
+    LeafExtentCache cache(kPageSize, 1, filler);  // 1 page total capacity
     LeafExtentCache::Handle h;
-    const uint8_t* p = cache.pin(4, kExtentPages, h, fb);
-    EXPECT_EQ(p, fb);              // refused → caller's fallback handed back
+    const uint8_t* p = cache.pin(4, kExtentPages, h);
+    EXPECT_EQ(p, nullptr);         // refused before the fill → caller reads itself
     EXPECT_EQ(h.entry, nullptr);   // nothing to unpin
     auto st = cache.stats();
     EXPECT_EQ(st.rejections, 1u);
@@ -205,15 +230,16 @@ TEST(LeafExtentCache, AdmissionTieKeepsIncumbent) {
     // then insert a 4th never-seen candidate.
     const uint64_t cap = 3 * kExtentPages * kPageSize;  // main fits < 3
     TempPageFile tf(500);
-    LeafExtentCache cache(cap, 1, tf.fd);
+    TestFiller filler(tf.path);
+    LeafExtentCache cache(cap, 1, filler);
     cache.set_expected_entries(8);  // tiny sketch: cold-slate ties dominate
 
     for (PageId pg = 16; pg < 16 + 3 * kExtentPages; pg += kExtentPages) {
         const uint8_t* p = nullptr;
-        auto h = pin_ok(cache, tf.fd, pg, kExtentPages, &p);
+        auto h = pin_ok(cache, filler, pg, kExtentPages, &p);
         cache.unpin(h);
         const uint8_t* p2 = nullptr;
-        auto h2 = pin_ok(cache, tf.fd, pg, kExtentPages, &p2);  // 2 hits each: equal freq
+        auto h2 = pin_ok(cache, filler, pg, kExtentPages, &p2);  // 2 hits each: equal freq
         cache.unpin(h2);
     }
     auto st0 = cache.stats();
@@ -222,7 +248,7 @@ TEST(LeafExtentCache, AdmissionTieKeepsIncumbent) {
     // 4th extent: same sketch frequency as the probation LRU (all tie) →
     // rejected, no eviction of the incumbents.
     const uint8_t* p = nullptr;
-    auto h = pin_ok(cache, tf.fd, 400, kExtentPages, &p);
+    auto h = pin_ok(cache, filler, 400, kExtentPages, &p);
     cache.unpin(h);
 
     auto st = cache.stats();
@@ -241,7 +267,8 @@ TEST(LeafExtentCache, AdmissionTieKeepsIncumbent) {
 // ---------------------------------------------------------------------------
 TEST(LeafExtentCache, SingleFlightTryLockContract) {
     TempPageFile tf(400);
-    LeafExtentCache cache(64ull << 20, 4, tf.fd);
+    TestFiller filler(tf.path);
+    LeafExtentCache cache(64ull << 20, 4, filler);
     cache.set_expected_entries(32);
 
     std::atomic<int> go{0};
@@ -251,7 +278,7 @@ TEST(LeafExtentCache, SingleFlightTryLockContract) {
             ++go;
             while (go.load() < 8) std::this_thread::yield();
             const uint8_t* p = nullptr;
-            auto h = pin_ok(cache, tf.fd, 200, kExtentPages, &p);
+            auto h = pin_ok(cache, filler, 200, kExtentPages, &p);
             TempPageFile::expect_page(p, 200, kExtentPages);
             cache.unpin(h);
         });
@@ -264,9 +291,9 @@ TEST(LeafExtentCache, SingleFlightTryLockContract) {
     EXPECT_LE(st.bytes_filled, 8u * kExtentPages * kPageSize);
     // Uncontended sequential access dedups trivially: second pin hits.
     const uint8_t* p = nullptr;
-    auto h = pin_ok(cache, tf.fd, 300, kExtentPages, &p);
+    auto h = pin_ok(cache, filler, 300, kExtentPages, &p);
     cache.unpin(h);
-    h = pin_ok(cache, tf.fd, 300, kExtentPages, &p);
+    h = pin_ok(cache, filler, 300, kExtentPages, &p);
     cache.unpin(h);
     auto st2 = cache.stats();
     EXPECT_EQ(st2.misses, st.misses + 1u);
@@ -279,18 +306,19 @@ TEST(LeafExtentCache, SingleFlightTryLockContract) {
 // ---------------------------------------------------------------------------
 TEST(LeafExtentCache, RunAliasMergedFill) {
     TempPageFile tf(400);
-    LeafExtentCache cache(64ull << 20, 1, tf.fd);
+    TestFiller filler(tf.path);
+    LeafExtentCache cache(64ull << 20, 1, filler);
     cache.set_expected_entries(32);
 
     const PageId p1 = 32, p2 = 32 + kExtentPages;
     const PageId aliases[] = {p2};
     LeafExtentCache::Handle h1;
     const uint8_t* run = cache.pin(p1, 2 * kExtentPages, h1, nullptr,
-                                   nullptr, nullptr, aliases, 1);
+                                   nullptr, aliases, 1);
     TempPageFile::expect_page(run, p1, kExtentPages);
 
     const uint8_t* p2ptr = nullptr;
-    auto h2 = pin_ok(cache, tf.fd, p2, kExtentPages, &p2ptr);
+    auto h2 = pin_ok(cache, filler, p2, kExtentPages, &p2ptr);
     TempPageFile::expect_page(p2ptr, p2, kExtentPages);  // offset correct
     EXPECT_NE(p2ptr, run);
     EXPECT_EQ(p2ptr, run + kExtentPages * kPageSize);
@@ -312,13 +340,14 @@ TEST(LeafExtentCache, RunAliasMergedFill) {
 // ---------------------------------------------------------------------------
 TEST(LeafExtentCache, InvalidateAll) {
     TempPageFile tf(200);
-    LeafExtentCache cache(64ull << 20, 2, tf.fd);
+    TestFiller filler(tf.path);
+    LeafExtentCache cache(64ull << 20, 2, filler);
     cache.set_expected_entries(32);
 
     const uint8_t* p1 = nullptr;
-    auto h1 = pin_ok(cache, tf.fd, 16, kExtentPages, &p1);
+    auto h1 = pin_ok(cache, filler, 16, kExtentPages, &p1);
     const uint8_t* p2 = nullptr;
-    auto h2 = pin_ok(cache, tf.fd, 48, kExtentPages, &p2);
+    auto h2 = pin_ok(cache, filler, 48, kExtentPages, &p2);
     cache.unpin(h2);  // only p1 stays pinned
 
     cache.invalidate_all();
@@ -332,7 +361,7 @@ TEST(LeafExtentCache, InvalidateAll) {
     // Refetch = miss (counters moved).
     const uint64_t misses_before = cache.stats().misses;
     const uint8_t* p3 = nullptr;
-    auto h3 = pin_ok(cache, tf.fd, 16, kExtentPages, &p3);
+    auto h3 = pin_ok(cache, filler, 16, kExtentPages, &p3);
     cache.unpin(h3);
     EXPECT_GT(cache.stats().misses, misses_before);
 }
@@ -343,7 +372,8 @@ TEST(LeafExtentCache, InvalidateAll) {
 // ---------------------------------------------------------------------------
 TEST(LeafExtentCache, ConcurrentPinsUnderEviction) {
     TempPageFile tf(8000);
-    LeafExtentCache cache(16 * kExtentPages * kPageSize, 4, tf.fd);
+    TestFiller filler(tf.path);
+    LeafExtentCache cache(16 * kExtentPages * kPageSize, 4, filler);
     cache.set_expected_entries(64);
 
     std::atomic<bool> bad{false};
@@ -354,7 +384,7 @@ TEST(LeafExtentCache, ConcurrentPinsUnderEviction) {
             for (int i = 0; i < 300; ++i) {
                 const PageId pg = (rng() % 900) * kExtentPages;
                 const uint8_t* p = nullptr;
-                auto h = pin_ok(cache, tf.fd, pg, kExtentPages, &p);
+                auto h = pin_ok(cache, filler, pg, kExtentPages, &p);
                 // Verify content while pinned.
                 for (uint32_t q = 0; q < kExtentPages; ++q) {
                     if (p[q * kPageSize + 3] !=
@@ -422,7 +452,7 @@ TEST(LeafExtentCacheIntegration, SearchParityAndHitAccounting) {
         sextant::tree::IVFTreeIndex::build_streaming_pca(s, tree_path, cfg);
     }
 
-    // Baseline results with the cache OFF (today's mmap path).
+    // Baseline results with the cache OFF (per-query direct reads).
     std::vector<sextant::Candidate> baseline;
     sextant::SearchConfig sc;
     sc.k = 10;
@@ -440,7 +470,7 @@ TEST(LeafExtentCacheIntegration, SearchParityAndHitAccounting) {
     // Cache ON: first query = misses; identical query again = hits; results
     // must match the cache-off baseline exactly.
     auto idx = sextant::tree::IVFTreeIndex::open(
-        tree_path, 8ull << 20, 1, 0, /*writable=*/true);  // 8 MiB — fits all leaves of this fixture
+        tree_path, 8ull << 20, 1, 0, /*writable=*/false);  // 8 MiB — fits all leaves of this fixture
     std::vector<float> q(dim, 0.3f);
     (void)idx->search(q.data(), 10, sc);  // warm
     auto s1 = idx->search_stats().snapshot_and_reset();
@@ -456,53 +486,5 @@ TEST(LeafExtentCacheIntegration, SearchParityAndHitAccounting) {
         EXPECT_EQ(with_cache[i].row_id, baseline[i].row_id);
     }
 
-    // Mutation invalidation: insert, then search again — must stay correct
-    // (no stale-leaf hits) and produce fresh misses.
-    std::vector<float> vec(dim, 0.9f);
-    sextant::tree::IVFTreeIndex::InsertPoint point;
-    point.vector = vec.data();
-    point.row_id = static_cast<sextant::RowId>(n + 1);
-    idx->insert_batch({point});
-    auto after = idx->search(q.data(), 10, sc);
-    auto s3 = idx->search_stats().snapshot_and_reset();
-    EXPECT_GT(s3.cache_misses, 0u) << "cache should have been invalidated";
-    ASSERT_EQ(after.size(), baseline.size());
-
-    std::filesystem::remove_all(dir);
-}
-
-TEST(LeafExtentCacheIntegration, PayloadLocsAreMmapPointers) {
-    // With the cache on, payload_locs must point at the MMAP (stable for the
-    // index's life), not at cache buffers (pins die at search exit).
-    const uint32_t n = 5000, dim = 16, n_clusters = 10;
-    const auto dir = std::filesystem::temp_directory_path() / "leaf_cache_pay";
-    std::filesystem::create_directories(dir);
-    const std::string base = write_test_fbin((dir / "base.fbin").string(),
-                                             n, dim, n_clusters);
-    const std::string tree_path = (dir / "tree").string();
-    {
-        sextant::FbinSource s(base);
-        sextant::tree::IVFTreeIndex::BuildConfig cfg;
-        cfg.k_root = 4;
-        cfg.leaf_capacity = 1000;
-        cfg.pca_dims = 0;
-        cfg.num_threads = 4;
-        cfg.closure_multiplier = 0.0f;
-        sextant::tree::IVFTreeIndex::build_streaming_pca(s, tree_path, cfg);
-    }
-    auto idx = sextant::tree::IVFTreeIndex::open(tree_path, 4ull << 20);
-    std::vector<float> q(dim, 0.5f);
-    sextant::SearchConfig sc;
-    sc.k = 5;
-    sc.adaptive_probe_gap = 0.0f;
-    sc.fastscan_W = 500;
-    std::vector<std::pair<const uint8_t*, uint32_t>> locs;
-    auto res = idx->search(q.data(), 5, sc, &locs);
-    ASSERT_EQ(res.size(), locs.size());
-    for (auto& [ptr, slot] : locs) {
-        // fetch_payload must be callable through the returned pointer after
-        // the search returned (payload-free fixture → empty view, no crash).
-        (void)idx->fetch_payload(ptr, slot);
-    }
     std::filesystem::remove_all(dir);
 }

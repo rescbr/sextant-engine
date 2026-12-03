@@ -46,13 +46,19 @@ void Superblock::write_copy(PageFile& file, PageId page,
 
 void Superblock::load(const PageFile& file) {
     SuperblockDisk active{}, shadow{};
-    bool active_ok = read_copy(file, kSuperblockPage, active);
-    bool shadow_ok = read_copy(file, kSuperblockShadowPage, shadow);
+    (void)read_copy(file, kSuperblockPage, active);
+    (void)read_copy(file, kSuperblockShadowPage, shadow);
+    load_from_copies(active, shadow);
+}
+
+void Superblock::load_from_copies(const SuperblockDisk& active,
+                                  const SuperblockDisk& shadow) {
+    const bool active_ok = active.magic == kSuperblockMagic;
+    const bool shadow_ok = shadow.magic == kSuperblockMagic;
 
     if (!active_ok && !shadow_ok) {
         throw Error(ErrorCode::CorruptIndex,
-                    "Superblock::load: neither copy has valid magic on '" +
-                        file.path() + "'");
+                    "Superblock::load: neither copy has valid magic");
     }
 
     // Pick the copy with the higher commit_seq. If only one is valid, use it.

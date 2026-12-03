@@ -15,8 +15,11 @@
 // The CLI catches all exceptions, prints to stderr, returns non-zero.
 
 #include "fbin_source.hpp"
+#include "tree_source.hpp"
+#include "quant/scalar_lloydmax_quantizer.hpp"
 #include <malloc.h>
 #include "fbin_io.hpp"
+#include "io/write_seq.hpp"
 #include "parquet_source.hpp"
 #include "parquet_glob_source.hpp"
 #include "shared_cli.hpp"
@@ -30,7 +33,6 @@
 #include "sextant/metrics.hpp"
 #include "tree/fsck.hpp"
 #include "tree/filter_data_io.hpp"
-#include "tree/ivf_tree_mutate.hpp"
 
 #include "quant/pq_quantizer.hpp"
 #include "simd_kernels.hpp"
@@ -46,10 +48,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <filesystem>
 #include <fstream>
 #include <glob.h>
@@ -73,18 +78,153 @@ using namespace sextant::fbin_io;  // FbinHeader, read_fbin_header, read_fbin_ve
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
+// Gate-0c marginal histogram file ("SQHG" v1): the per-dimension histogram of
+// a build input, so a global scalar quantizer can be refit from statistics of
+// the ORIGINALS without storing or decoding vectors.
+//   [magic u32 "SQHG"][u32 version=1][u32 dim][u32 bins][u64 values]
+//   [f32 lo, f32 hi] × dim   (uniform bin edges per dim)
+//   [u64 count] × dim × bins
+// ---------------------------------------------------------------------------
+struct MarginalHistFile {
+    uint32_t dim = 0, bins = 0;
+    uint64_t values = 0;
+    std::vector<float> edges;      // dim × {lo, hi}
+    std::vector<uint64_t> counts;  // dim × bins
+    sextant::MarginalHistogram view() const {
+        return sextant::MarginalHistogram{dim, bins, edges.data(), counts.data()};
+    }
+};
+
+void write_marginal_histogram(const std::string& path, uint32_t dim,
+                              uint32_t bins, const float* edges,
+                              const uint64_t* counts) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) throw sextant::Error(sextant::ErrorCode::IoError, "cannot create histogram " + path);
+    const uint32_t magic = 0x47485353;  // "SQHG"
+    const uint32_t version = 1;
+    uint64_t values = 0;
+    for (size_t i = 0; i < size_t(dim) * bins; ++i) values += counts[i];
+    f.write(reinterpret_cast<const char*>(&magic), 4);
+    f.write(reinterpret_cast<const char*>(&version), 4);
+    f.write(reinterpret_cast<const char*>(&dim), 4);
+    f.write(reinterpret_cast<const char*>(&bins), 4);
+    f.write(reinterpret_cast<const char*>(&values), 8);
+    f.write(reinterpret_cast<const char*>(edges), std::streamsize(dim) * 2 * 4);
+    f.write(reinterpret_cast<const char*>(counts),
+            std::streamsize(dim) * bins * 8);
+    f.flush();
+    if (!f) throw sextant::Error(sextant::ErrorCode::IoError, "short write on histogram " + path);
+}
+
+MarginalHistFile read_marginal_histogram(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw sextant::Error(sextant::ErrorCode::IoError, "cannot open histogram " + path);
+    uint32_t magic = 0, version = 0;
+    MarginalHistFile h;
+    f.read(reinterpret_cast<char*>(&magic), 4);
+    f.read(reinterpret_cast<char*>(&version), 4);
+    f.read(reinterpret_cast<char*>(&h.dim), 4);
+    f.read(reinterpret_cast<char*>(&h.bins), 4);
+    f.read(reinterpret_cast<char*>(&h.values), 8);
+    if (!f || magic != 0x47485353 || version != 1 || h.dim == 0 || h.bins < 2)
+        throw sextant::Error(sextant::ErrorCode::CorruptIndex,
+                    "not an SQHG v1 marginal histogram: " + path);
+    h.edges.resize(size_t(h.dim) * 2);
+    h.counts.resize(size_t(h.dim) * h.bins);
+    f.read(reinterpret_cast<char*>(h.edges.data()),
+           std::streamsize(h.edges.size()) * 4);
+    f.read(reinterpret_cast<char*>(h.counts.data()),
+           std::streamsize(h.counts.size()) * 8);
+    if (!f) throw sextant::Error(sextant::ErrorCode::CorruptIndex, "truncated histogram " + path);
+    return h;
+}
+
+// ---------------------------------------------------------------------------
+// Direct-I/O plumbing shared by the tree commands: unit override + stats.
+// ---------------------------------------------------------------------------
+namespace {
+
+/// --io-unit <KiB>: access-layer unit override (engine unit = ZFS
+/// recordsize; auto-detect falls back to 1 MiB on this box). 0 = detect.
+sextant::io::IoConfig io_config_from_cli(const cmdline::parser& p) {
+    sextant::io::IoConfig cfg;
+    if (p.exist("io-unit")) {
+        const uint32_t kib = p.get<uint32_t>("io-unit");
+        if (kib) cfg.unit_override = kib * 1024u;
+    }
+    return cfg;
+}
+
+/// One line of access-layer counters: what the engine read from the device,
+/// over-read (gap bytes of coalesced runs), queue depth, latency buckets,
+/// and the ZFS iostats sampled by the caller (sample_zfs before/after).
+void print_io_stats(const char* tag, const sextant::io::IoStatsSnapshot& io,
+                    uint64_t resident_bytes) {
+    // Latency histogram: p50 / p99 / p99.9 over read runs (log2 ns buckets).
+    uint64_t total = 0;
+    for (uint64_t b : io.read_lat_ns) total += b;
+    auto pct = [&](double q) {
+        if (total == 0) return 0.0;
+        uint64_t acc = 0;
+        for (size_t b = 0; b < io.read_lat_ns.size(); ++b) {
+            acc += io.read_lat_ns[b];
+            if (static_cast<double>(acc) >= q * static_cast<double>(total))
+                return static_cast<double>(1ull << b) / 1e6;  // ms (bucket floor)
+        }
+        return 0.0;
+    };
+    std::cerr << "io-stats[" << tag << "]:"
+              << " read_bytes=" << io.read_bytes
+              << " over_read_bytes=" << io.over_read_bytes
+              << " read_ops=" << io.read_ops
+              << " read_requests=" << io.read_requests
+              << " in_flight_max=" << io.in_flight_max
+              << " read_ms p50=" << pct(0.5) << " p99=" << pct(0.99)
+              << " p999=" << pct(0.999)
+              << " resident_bytes=" << resident_bytes
+              << " avg_MiB_per_op="
+              << (io.read_ops ? static_cast<double>(io.read_bytes) /
+                                     static_cast<double>(io.read_ops) / 1048576.0
+                               : 0.0)
+              << " zfs_direct_read_bytes=" << io.zfs.direct_read_bytes
+              << " zfs_arc_read_bytes=" << io.zfs.arc_read_bytes
+              << " cached_bytes=" << io.zfs.cached_bytes
+              << (io.zfs.valid ? "" : " (zfs sample unavailable)")
+              << "\n";
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
 // build-tree-pca: PCA-preconditioned streaming build
 // ---------------------------------------------------------------------------
 int cmd_build_tree_pca(int argc, char* argv[]) {
     using namespace sextant;
 
     cmdline::parser p;
-    p.add<std::string>("input", 0, "Base vectors (.fbin/.parquet)", true);
+    p.add<std::string>("input", 0, "Base vectors (.fbin/.parquet)", false, "");
     p.add<std::string>("vector-col", 0, "Vector column name in parquet (default: embedding)", false, "embedding");
     p.add("vector-fp16", 0,
           "FLBA vector column holds fp16 halves (dim*2 bytes per row;"
           " converted to fp32 on read)");
     p.add<std::string>("index", 0, "Output tree file path", true);
+    p.add<std::string>("input-tree", 0,
+         "Gate-0c: build from the RECONSTRUCTIONS of an existing tree "
+         "(decoded on the fly in row-id order — no decoded .fbin is written). "
+         "Mutually exclusive with --input.", false, "");
+    p.add<std::string>("hist-out", 0,
+         "Gate-0c: also write the per-dimension histogram of the build input "
+         "(min/max + counts per dim, fp32 edges / u64 counts, SQHG v1); a "
+         "second file <hist-out>.sample holds the same bins over the 20k "
+         "training sample.", false, "");
+    p.add<std::string>("hist-bins", 0,
+         "Bins per dimension for --hist-out, comma-separated for several "
+         "resolutions in one pass (default 64; e.g. 32,64,256). With more "
+         "than one value the files are <hist-out>.b<BINS>[.sample]", false, "64");
+    p.add<std::string>("fit-from-histogram", 0,
+         "Gate-0c: fit the global quantizer (scalar_lloydmax / scalar_shape) "
+         "from an SQHG marginal histogram of ORIGINAL values instead of the "
+         "20k training sample. Clustering, PCA and codes still use --input.", false, "");
     p.add<uint32_t>("k-root", 0, "Root branching factor (0=auto)", false, 0);
     p.add<uint32_t>("leaf-capacity", 0, "Max vectors per leaf", false, 5000);
     p.add<uint64_t>("stage-budget-mb", 0,
@@ -143,6 +283,14 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
     p.add<std::string>("metrics-file", 0,
         "Append build phase metrics as JSON lines (build.* field names)",
         false, "");
+    p.add<uint32_t>("io-unit", 0,
+        "Access-layer unit in KiB for tree reads (--input-tree / "
+        "--anchor-quantizers): the dataset's ZFS recordsize (1024 on "
+        "/mnt/sextant, 128 on /mnt/sextant-sm). 0 = auto-detect (falls "
+        "back to 1 MiB when the recordsize is not detectable).", false, 0);
+    p.add("io-stats", 0,
+        "Print the access-layer I/O counters of the inputs read (bytes, "
+        "over-read, in-flight, latency, ZFS direct/arc bytes).");
     p.add("no-plane-attach", 0,
           "Skip the default routing-plane attachment (b1g). The plane adds "
           "16 B/vector and buys ~+17% cold QPS at iso-recall (validated on "
@@ -160,6 +308,13 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
         "optimal cold sweep) or leaf (v2 — blocks ride the leaf extents; "
         "parity on small-record storage, needed for in-leaf mutation)",
         false, "blob");
+    p.add<std::string>("anchor-quantizers", 0,
+        "Gate-0b: previous-generation tree whose quantizer GRID is reused "
+        "verbatim (global families: the whole level table / codebook; local "
+        "families: the closest previous leaf's lo/steps or centroid+codebook, "
+        "matched by nearest raw-space leaf centroid) instead of fitting it "
+        "on this build's input. Clustering/PCA/codes still use the input.",
+        false, "");
     p.parse_check(argc, argv);
 
     {
@@ -252,6 +407,20 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
     cfg.params.pq4_m = p.get<uint16_t>("pq4-m");
     cfg.params.scan_pq_bits = static_cast<uint8_t>(p.get<uint32_t>("pq-bits"));
     cfg.params.quantizer_type = p.get<std::string>("quantizer");
+    // Gate-0b anchoring: open the previous tree; it must outlive the build.
+    std::unique_ptr<tree::IVFTreeIndex> anchor_idx;
+    io::ZfsIoStats zfs_before{};
+    const io::IoConfig io_cfg = io_config_from_cli(p);
+    {
+        const std::string ap = p.get<std::string>("anchor-quantizers");
+        if (!ap.empty()) {
+            anchor_idx = tree::IVFTreeIndex::open(ap, 0, 1, 0, false, &io_cfg);
+            if (p.exist("io-stats") && !zfs_before.valid) { anchor_idx->sample_zfs(); zfs_before = anchor_idx->io_stats().zfs; }
+            cfg.anchor_quantizers = anchor_idx.get();
+            std::cerr << "build-tree: anchoring quantizers to '" << ap
+                      << "' (" << anchor_idx->quantizer_type() << ")\n";
+        }
+    }
     if (p.exist("prq-nsplits"))
         cfg.params.prq_nsplits = p.get<uint32_t>("prq-nsplits");
     if (p.exist("prq-beam-size"))
@@ -317,6 +486,33 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
     }
 
     const std::string input_path = p.get<std::string>("input");
+    const std::string input_tree_path = p.get<std::string>("input-tree");
+    if (input_path.empty() == input_tree_path.empty()) {
+        std::cerr << "build-tree: give exactly one of --input <fbin/parquet> "
+                     "or --input-tree <tree>\n";
+        return 1;
+    }
+    std::unique_ptr<tree::IVFTreeIndex> src_tree;
+    std::unique_ptr<FbinSource> fbin_src;
+    if (!input_tree_path.empty()) {
+        src_tree = tree::IVFTreeIndex::open(input_tree_path, 0, 1, 0, false, &io_cfg);
+        if (p.exist("io-stats")) { src_tree->sample_zfs(); zfs_before = src_tree->io_stats().zfs; }
+        std::cerr << "build-tree: input = reconstructions of '" << input_tree_path
+                  << "' (quantizer=" << src_tree->quantizer_type() << ", n="
+                  << src_tree->n_vectors() << ", dim=" << src_tree->dim()
+                  << "), decoded on the fly\n";
+    }
+    MarginalHistFile hist_in;
+    sextant::MarginalHistogram hist_in_view;
+    if (p.exist("fit-from-histogram")) {
+        hist_in = read_marginal_histogram(p.get<std::string>("fit-from-histogram"));
+        hist_in_view = hist_in.view();
+        cfg.fit_histogram = &hist_in_view;
+        std::cerr << "build-tree: fitting the global quantizer from histogram '"
+                  << p.get<std::string>("fit-from-histogram") << "' ("
+                  << hist_in.dim << " dims x " << hist_in.bins << " bins, "
+                  << hist_in.values << " values)\n";
+    }
     const std::string vector_col = p.exist("vector-col")
         ? p.get<std::string>("vector-col") : "embedding";
     const std::string label_file = p.get<std::string>("label-file");
@@ -343,7 +539,41 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
         return result;
     };
 
-    bool is_parquet = input_path.size() >= 8 &&
+    const std::string hist_out_path = p.get<std::string>("hist-out");
+    std::vector<std::vector<float>> hist_edges;
+    std::vector<std::vector<uint64_t>> hist_counts, hist_sample;
+    std::vector<tree::IVFTreeIndex::BuildConfig::HistSink> hist_sinks;
+    if (!hist_out_path.empty()) {
+        std::string tok;
+        std::istringstream hb(p.get<std::string>("hist-bins"));
+        while (std::getline(hb, tok, ',')) {
+            if (tok.empty()) continue;
+            long b = std::stol(tok);
+            if (b < 2) {
+                std::cerr << "build-tree: --hist-bins values must be >= 2\n";
+                return 1;
+            }
+            hist_sinks.push_back({static_cast<uint32_t>(b), nullptr, nullptr, nullptr});
+        }
+        if (hist_sinks.empty()) {
+            std::cerr << "build-tree: --hist-out given but --hist-bins is empty\n";
+            return 1;
+        }
+        cfg.hist_sinks = &hist_sinks;
+        hist_edges.resize(hist_sinks.size());
+        hist_counts.resize(hist_sinks.size());
+        hist_sample.resize(hist_sinks.size());
+        for (size_t k = 0; k < hist_sinks.size(); ++k) {
+            hist_sinks[k].edges = &hist_edges[k];
+            hist_sinks[k].counts = &hist_counts[k];
+            hist_sinks[k].sample = &hist_sample[k];
+        }
+        if (src_tree)
+            std::cerr << "build-tree: note --hist-out on --input-tree histograms "
+                         "RECONSTRUCTIONS, not originals\n";
+    }
+
+    bool is_parquet = !src_tree && input_path.size() >= 8 &&
         input_path.compare(input_path.size() - 8, 8, ".parquet") == 0;
     // Also check if it's a glob that matches parquet files
     if (!is_parquet && input_path.find('*') != std::string::npos) {
@@ -409,11 +639,52 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
             result = tree::IVFTreeIndex::build_streaming_pca(
                 source, p.get<std::string>("index"), cfg);
         }
-    } else {
-        FbinSource source(input_path,
+    } else if (src_tree) {
+        TreeSource source(*src_tree,
             std::max<uint32_t>(1u, p.get<uint32_t>("chunk-vectors")));
         result = tree::IVFTreeIndex::build_streaming_pca(
             source, p.get<std::string>("index"), cfg);
+    } else {
+        fbin_src = std::make_unique<FbinSource>(input_path,
+            std::max<uint32_t>(1u, p.get<uint32_t>("chunk-vectors")));
+        result = tree::IVFTreeIndex::build_streaming_pca(
+            *fbin_src, p.get<std::string>("index"), cfg);
+    }
+    if (p.exist("io-stats")) {
+        io::ZfsIoStats z0;
+        {
+            // Pool-wide delta of the whole build: re-read the counters now,
+            // the "before" sample was taken right after the inputs opened.
+            io::ZfsIoStats now;
+            if (src_tree) { src_tree->sample_zfs(); now = src_tree->io_stats().zfs; z0 = zfs_before; }
+            else if (anchor_idx) { anchor_idx->sample_zfs(); now = anchor_idx->io_stats().zfs; z0 = zfs_before; }
+            else { z0 = {}; now = {}; }
+            if (src_tree) print_io_stats("input-tree", src_tree->io_stats(), src_tree->resident_bytes());
+            if (anchor_idx) print_io_stats("anchor", anchor_idx->io_stats(), anchor_idx->resident_bytes());
+            if (fbin_src) print_io_stats("input-fbin", fbin_src->io_stats(), 0);
+            if (now.valid) {
+                const io::ZfsIoStats d = io::zfs_delta(z0, now);
+                std::cerr << "io-stats[pool-delta]: zfs_direct_read_bytes=" << d.direct_read_bytes
+                          << " zfs_arc_read_bytes=" << d.arc_read_bytes
+                          << " cached_bytes=" << d.cached_bytes << "\n";
+            }
+        }
+    }
+    if (!hist_out_path.empty()) {
+        const uint32_t dim = result.dim;
+        for (size_t k = 0; k < hist_sinks.size(); ++k) {
+            const bool multi = hist_sinks.size() > 1;
+            const std::string base =
+                multi ? hist_out_path + ".b" + std::to_string(hist_sinks[k].bins)
+                      : hist_out_path;
+            write_marginal_histogram(base, dim, hist_sinks[k].bins,
+                                     hist_edges[k].data(), hist_counts[k].data());
+            write_marginal_histogram(base + ".sample", dim, hist_sinks[k].bins,
+                                     hist_edges[k].data(), hist_sample[k].data());
+            std::cerr << "build-tree: wrote histogram " << base << " and "
+                      << base << ".sample (" << dim << " dims x "
+                      << hist_sinks[k].bins << " bins)\n";
+        }
     }
     std::cout << "built tree index (pca) '" << result.index_path
               << "': n=" << result.n_vectors
@@ -581,71 +852,6 @@ bool parse_filter_predicate(const std::string& filter_str, sextant::Predicate& p
 
 }  // namespace
 
-int cmd_plane_attach(int argc, char* argv[]) {
-    using namespace sextant;
-
-    cmdline::parser p;
-    p.add<std::string>("index", 0, "Tree index file (must be plane-less)",
-                      true);
-    p.add<std::string>("base", 0, "Base .fbin the tree was built from "
-                      "(build row order)", true);
-    p.add<std::string>("enc", 0, "Plane encoding: u4lm (64 B/vec, best), "
-                      "u4lm_pv (+per-vector renorm), b1g (16 B/vec)",
-                      false, "u4lm");
-    p.add<uint32_t>("rank", 0, "PCA plane rank", false, 128);
-    p.add<uint32_t>("train-rows", 0, "Basis/codebook training sample "
-                    "(spread-sampled)", false, 20000);
-    p.parse_check(argc, argv);
-
-    const std::string index_path = p.get<std::string>("index");
-    const std::string base_path = p.get<std::string>("base");
-    const std::string enc_s = p.get<std::string>("enc");
-    tree::PlaneEncoding enc;
-    if (enc_s == "u4lm") enc = tree::PlaneEncoding::U4LM;
-    else if (enc_s == "u4lm_pv") enc = tree::PlaneEncoding::U4LM_PV;
-    else if (enc_s == "b1g") enc = tree::PlaneEncoding::B1G;
-    else {
-        std::cerr << "plane-attach: unknown encoding '" << enc_s << "'\n";
-        return 1;
-    }
-
-    fbin_io::FbinHeader hdr;
-    if (!fbin_io::read_fbin_header(base_path, hdr) || hdr.n == 0) {
-        std::cerr << "plane-attach: cannot read " << base_path << "\n";
-        return 1;
-    }
-    int fd = ::open(base_path.c_str(), O_RDONLY);
-    if (fd < 0) {
-        std::cerr << "plane-attach: open failed\n";
-        return 1;
-    }
-    struct stat st;
-    if (::fstat(fd, &st) != 0 ||
-        static_cast<uint64_t>(st.st_size) <
-            8 + static_cast<uint64_t>(hdr.n) * hdr.dim * 4) {
-        ::close(fd);
-        std::cerr << "plane-attach: base file truncated\n";
-        return 1;
-    }
-    void* m = ::mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    ::close(fd);
-    if (m == MAP_FAILED) {
-        std::cerr << "plane-attach: mmap failed\n";
-        return 1;
-    }
-    const auto* base = reinterpret_cast<const float*>(
-        static_cast<const uint8_t*>(m) + 8);
-
-    auto idx = tree::IVFTreeIndex::open(index_path, 0, 1, 0, /*writable=*/true);
-    idx->attach_plane(base, hdr.n, hdr.dim, enc,
-                      static_cast<uint16_t>(p.get<uint32_t>("rank")),
-                      p.get<uint32_t>("train-rows"));
-    ::munmap(m, st.st_size);
-    std::cout << "plane-attach: OK (" << enc_s << ", rank "
-              << p.get<uint32_t>("rank") << ")\n";
-    return 0;
-}
-
 int cmd_tree_search(int argc, char* argv[]) {
     using namespace sextant;
 
@@ -715,20 +921,27 @@ int cmd_tree_search(int argc, char* argv[]) {
         "identical to per-query search). 0 = per-query search. Incompatible "
         "with payload output", false, 0);
     p.add<uint32_t>("cache-mb", 0,
-        "Engine-owned leaf cache in MiB (0=off: mmap path). Warm results "
+        "Engine-owned leaf cache in MiB (0=off: per-query direct reads). Warm results "
         "with a cache must be labeled with this size (BENCHMARK_RULES)", false, 0);
     p.add<uint32_t>("cache-window-pct", 0,
         "LeafCache W-TinyLFU window as % of capacity (default 1, Caffeine)", false, 1);
     p.add<uint32_t>("plane-cache-mb", 0,
-        "Independent W-TinyLFU cache for plane row blocks (routing tier, "
-        "~16 B/vec at b1g; 0=off: mmap the plane). Warms hot leaves' "
-        "routing rows under skewed traffic", false, 0);
+        "Accepted and IGNORED (the plane sweep reads every leaf's blocks "
+        "once per batch through the access layer; a cache never paid off).",
+        false, 0);
     p.add<uint32_t>("passes", 0,
         "Run the query set N times. N>=2 discards the first pass as warmup "
         "and times the rest (BENCHMARK_RULES warm measurement; combine with "
         "--cache-mb and report the cache size with the result)", false, 1);
     p.add<std::string>("metrics-file", 0,
         "Append search window metrics as one JSON line (search.* field names)", false, "");
+    p.add<uint32_t>("io-unit", 0,
+        "Access-layer unit in KiB (the dataset's ZFS recordsize: 1024 on "
+        "/mnt/sextant, 128 on /mnt/sextant-sm; 0 = auto-detect)", false, 0);
+    p.add("io-stats", 0,
+        "Print the access-layer I/O counters (engine bytes read, over-read, "
+        "in-flight, latency) and the ZFS iostats delta of the run (direct vs "
+        "arc read bytes, Cached).");
     p.add<std::string>("output", 0, "Output file (default stdout)", false, "");
     p.add<std::string>("filter", 0,
         "Filter predicate (repeatable: pass --filter multiple times for AND). "
@@ -778,16 +991,28 @@ int cmd_tree_search(int argc, char* argv[]) {
     const bool with_payload = p.exist("with-payload");
     const bool payload_text = p.exist("payload-text");
     const bool with_vectors = p.exist("with-vectors");
+    if (with_payload || with_vectors) {
+        // broken pending segmented storage / ABI v2
+        std::cerr << "tree-search: --with-payload / --with-vectors are broken "
+                     "pending segmented storage / ABI v2 (leaf pointers no "
+                     "longer outlive a search)\n";
+        return 1;
+    }
 
     // Scalar scan kernel selection: resolved into the coder's params at
     // open (must precede open — the factory reads the override once).
     // Default -1 = auto (AVX512/VNNI when available), matching the C-API.
     sextant::tree::set_scan_i8_override(p.exist("scan-i8")
         ? p.get<int>("scan-i8") : -1);
+    const io::IoConfig io_cfg = io_config_from_cli(p);
     auto idx = tree::IVFTreeIndex::open(p.get<std::string>("index"),
         static_cast<uint64_t>(p.get<uint32_t>("cache-mb")) * 1024 * 1024,
-        p.get<uint32_t>("cache-window-pct"),
-        static_cast<uint64_t>(p.get<uint32_t>("plane-cache-mb")) * 1024 * 1024);
+        p.get<uint32_t>("cache-window-pct"), 0, false, &io_cfg);
+    io::ZfsIoStats zfs_before{};
+    if (p.exist("io-stats")) {
+        idx->sample_zfs();
+        zfs_before = idx->io_stats().zfs;
+    }
 
     // Read query file (.fbin or .parquet).
     const std::string query_path = p.get<std::string>("query");
@@ -829,11 +1054,7 @@ int cmd_tree_search(int argc, char* argv[]) {
         qdim = qh.dim;
         qcount = qh.n;
         queries.resize(static_cast<size_t>(qcount) * qdim);
-        std::ifstream qf(query_path, std::ios::binary);
-        qf.seekg(8);
-        qf.read(reinterpret_cast<char*>(queries.data()),
-                static_cast<std::streamsize>(qcount) * qdim * sizeof(float));
-        qf.close();
+        fbin_io::FbinReader(query_path).read_rows(0, qcount, queries.data());
         if (need_normalize) {
             for (uint32_t i = 0; i < qcount; ++i) {
                 simd::normalize_row_f32(&queries[i * qdim], qdim);
@@ -877,12 +1098,12 @@ int cmd_tree_search(int argc, char* argv[]) {
     if (batch_window > 0) {
         if (with_payload) {
             std::cerr << "tree-search: --batch-window is incompatible with "
-                         "payload output (per-query mmap locations)\n";
+                         "payload output (per-query leaf locations)\n";
             return 1;
         }
         if (with_vectors) {
             std::cerr << "tree-search: --batch-window is incompatible with "
-                         "vector output (per-query mmap locations)\n";
+                         "vector output (per-query leaf locations)\n";
             return 1;
         }
         // Batch mode has no cross-query thread pool: search_batch
@@ -942,10 +1163,6 @@ int cmd_tree_search(int argc, char* argv[]) {
         std::cerr << "filter: " << pred.column << " " << fs << "\n";
         scfg.predicates.push_back(std::move(pred));
     }
-
-    std::ifstream qf(p.get<std::string>("query"), std::ios::binary);
-    qf.seekg(8);
-    // (queries are read in bulk below for parallel processing)
 
     // Load ground truth if provided.
     //   .gtmm — canonical GTMM (see include/sextant/ground_truth.hpp):
@@ -1335,14 +1552,6 @@ int cmd_tree_search(int argc, char* argv[]) {
                       << (st.queries ? double(st.cache_bytes_filled) / st.queries : 0.0);
         }
     }
-    if (p.get<uint32_t>("plane-cache-mb") > 0) {
-        uint64_t ph = 0, pm = 0;
-        idx->plane_cache_hitmiss(ph, pm);
-        if (ph + pm > 0) {
-            std::cerr << " PlaneCache=" << p.get<uint32_t>("plane-cache-mb")
-                      << "MB hit=" << (100.0 * ph / (ph + pm)) << "%";
-        }
-    }
     std::cerr << " cpu=" << cpu_win << "s util=" << (100.0 * util) << "%";
     if (st.wall_seconds > 0) {
         const double rshare = static_cast<double>(st.routing_ns) / 1e9 /
@@ -1353,12 +1562,18 @@ int cmd_tree_search(int argc, char* argv[]) {
                                  : 0.0);
     }
     std::cerr << "\n";
+    if (p.exist("io-stats")) {
+        idx->sample_zfs();
+        io::IoStatsSnapshot io_now = idx->io_stats();
+        io_now.zfs = io::zfs_delta(zfs_before, io_now.zfs);
+        print_io_stats("index", io_now, idx->resident_bytes());
+    }
     double read_stream_gbps = 0, uncoalesced_capacity_qps = 0;
     if (bst.batches > 0) {
         const double fanout = bst.leaves_unique > 0
             ? static_cast<double>(bst.leaf_scans) / bst.leaves_unique
             : 0.0;
-        // read_stream_gbps = bytes / summed per-leaf pread wall = mean
+        // read_stream_gbps = bytes / summed per-run read waits = mean
         // PER-STREAM sequential bandwidth. uncoalesced_capacity_qps (the
         // immediate-class request-rate ceiling) is only derivable from
         // singleton windows: 1/mean-lonely-sweep-wall; multi-query
@@ -1594,16 +1809,7 @@ int cmd_sweep(int argc, char* argv[]) {
     const uint32_t qdim = qh.dim;
     const uint32_t qcount = qh.n;
     std::vector<float> queries(static_cast<size_t>(qcount) * qdim);
-    {
-        std::ifstream qf(query_path, std::ios::binary);
-        qf.seekg(8);
-        qf.read(reinterpret_cast<char*>(queries.data()),
-                static_cast<std::streamsize>(qcount) * qdim * sizeof(float));
-        if (!qf.good()) {
-            std::cerr << "sweep: failed to read query vectors\n";
-            return 1;
-        }
-    }
+    fbin_io::FbinReader(query_path).read_rows(0, qcount, queries.data());
     if (idx->metric() == MetricKind::InnerProduct) {
         for (uint32_t i = 0; i < qcount; ++i)
             simd::normalize_row_f32(&queries[static_cast<size_t>(i) * qdim],
@@ -1933,229 +2139,6 @@ int cmd_sweep(int argc, char* argv[]) {
 // current live_count).
 // ---------------------------------------------------------------------------
 
-int cmd_tree_insert(int argc, char* argv[]) {
-    using namespace sextant;
-
-    cmdline::parser p;
-    p.add<std::string>("index", 0, "Tree index file", true);
-    p.add<std::string>("vectors", 0, "Vectors to insert (.fbin)", true);
-    p.add<int64_t>("start-row-id", 0,
-        "Starting row ID for inserted vectors (default: current live count)",
-        false, -1);
-    p.add<std::string>("log-level", 0, "debug/info/warn/error", false, "info");
-    p.parse_check(argc, argv);
-
-    {
-        const auto lvl = p.get<std::string>("log-level");
-        if (lvl == "debug") set_log_level(LogLevel::Debug);
-        else if (lvl == "warn") set_log_level(LogLevel::Warn);
-        else if (lvl == "error") set_log_level(LogLevel::Error);
-    }
-
-    const std::string index_path = p.get<std::string>("index");
-    const std::string vec_path = p.get<std::string>("vectors");
-
-    // Read the vector file.
-    FbinHeader vh;
-    if (!read_fbin_header(vec_path, vh)) {
-        std::cerr << "tree-insert: cannot read " << vec_path << "\n";
-        return 1;
-    }
-
-    auto idx = tree::IVFTreeIndex::open(index_path, 0, 1, 0, /*writable=*/true);
-    if (vh.dim != idx->dim()) {
-        std::cerr << "tree-insert: dim mismatch (file=" << vh.dim
-                  << ", index=" << idx->dim() << ")\n";
-        return 1;
-    }
-
-    // Determine starting row_id.
-    int64_t start_rid = p.get<int64_t>("start-row-id");
-    if (start_rid < 0)
-        start_rid = static_cast<int64_t>(idx->live_count());
-
-    // Read all vectors and build InsertPoints.
-    const uint32_t dim = vh.dim;
-    std::vector<float> storage(static_cast<size_t>(vh.n) * dim);
-    {
-        std::ifstream f(vec_path, std::ios::binary);
-        f.seekg(8);  // skip header
-        f.read(reinterpret_cast<char*>(storage.data()),
-               static_cast<std::streamsize>(storage.size() * sizeof(float)));
-        if (!f.good()) {
-            std::cerr << "tree-insert: failed to read vectors\n";
-            return 1;
-        }
-    }
-
-    std::vector<tree::IVFTreeIndex::InsertPoint> points;
-    points.reserve(vh.n);
-    for (uint32_t i = 0; i < vh.n; ++i) {
-        points.push_back({&storage[static_cast<size_t>(i) * dim],
-                          static_cast<RowId>(start_rid + i), {}, {}});
-    }
-
-    const uint64_t before = idx->live_count();
-    idx->insert_batch(points);
-    const uint64_t after = idx->live_count();
-
-    std::cout << "inserted " << (after - before) << " vectors into " << index_path
-              << " (count: " << before << " → " << after
-              << ", leaves: " << idx->n_leaves() << ")\n";
-    return 0;
-}
-
-// ---------------------------------------------------------------------------
-// tree-delete: delete vectors by row ID from an existing tree index.
-// Row IDs are read from a text file (one per line) or a binary .uids file
-// (uint64, little-endian).
-// ---------------------------------------------------------------------------
-
-int cmd_tree_delete(int argc, char* argv[]) {
-    using namespace sextant;
-
-    cmdline::parser p;
-    p.add<std::string>("index", 0, "Tree index file", true);
-    p.add<std::string>("row-ids", 0,
-        "Row IDs to delete. Text file (one per line) or binary .uids "
-        "(uint64 LE)", true);
-    p.add<std::string>("format", 0, "text or binary", false, "text");
-    p.add<std::string>("log-level", 0, "debug/info/warn/error", false, "info");
-    p.parse_check(argc, argv);
-
-    {
-        const auto lvl = p.get<std::string>("log-level");
-        if (lvl == "debug") set_log_level(LogLevel::Debug);
-        else if (lvl == "warn") set_log_level(LogLevel::Warn);
-        else if (lvl == "error") set_log_level(LogLevel::Error);
-    }
-
-    const std::string index_path = p.get<std::string>("index");
-    const std::string rids_path = p.get<std::string>("row-ids");
-    const std::string fmt = p.get<std::string>("format");
-
-    // Read row IDs.
-    std::vector<RowId> row_ids;
-    if (fmt == "binary") {
-        std::ifstream f(rids_path, std::ios::binary);
-        if (!f) {
-            std::cerr << "tree-delete: cannot open " << rids_path << "\n";
-            return 1;
-        }
-        uint64_t rid;
-        while (f.read(reinterpret_cast<char*>(&rid), sizeof(rid)))
-            row_ids.push_back(static_cast<RowId>(rid));
-    } else {
-        std::ifstream f(rids_path);
-        if (!f) {
-            std::cerr << "tree-delete: cannot open " << rids_path << "\n";
-            return 1;
-        }
-        std::string line;
-        while (std::getline(f, line)) {
-            // Trim whitespace.
-            line.erase(0, line.find_first_not_of(" \t\r\n"));
-            if (line.empty()) continue;
-            try {
-                row_ids.push_back(static_cast<RowId>(std::stoll(line)));
-            } catch (...) {
-                std::cerr << "tree-delete: skipping invalid row ID: " << line << "\n";
-            }
-        }
-    }
-
-    auto idx = tree::IVFTreeIndex::open(index_path, 0, 1, 0, /*writable=*/true);
-    const uint64_t before = idx->live_count();
-    idx->delete_batch(row_ids);
-    const uint64_t after = idx->live_count();
-
-    std::cout << "deleted " << (before - after) << " of " << row_ids.size()
-              << " row IDs from " << index_path
-              << " (count: " << before << " → " << after << ")\n";
-    return 0;
-}
-
-// ---------------------------------------------------------------------------
-// tree-vacuum: repair stale filter summaries after deletes.
-// ---------------------------------------------------------------------------
-
-int cmd_tree_vacuum(int argc, char* argv[]) {
-    using namespace sextant;
-
-    cmdline::parser p;
-    p.add<std::string>("index", 0, "Tree index file", true);
-    p.add("rebuild-cardinality", 0,
-        "Rebuild cardinality table (re-scans all filter columns)");
-    p.add<uint32_t>("batch-size", 0, "Leaves per commit batch", false, 256);
-    p.add<std::string>("log-level", 0, "debug/info/warn/error", false, "info");
-    p.parse_check(argc, argv);
-
-    {
-        const auto lvl = p.get<std::string>("log-level");
-        if (lvl == "debug") set_log_level(LogLevel::Debug);
-        else if (lvl == "warn") set_log_level(LogLevel::Warn);
-        else if (lvl == "error") set_log_level(LogLevel::Error);
-    }
-
-    const std::string index_path = p.get<std::string>("index");
-
-    auto idx = tree::IVFTreeIndex::open(index_path, 0, 1, 0, /*writable=*/true);
-    tree::IVFTreeIndex::VacuumConfig cfg;
-    cfg.rebuild_cardinality = p.exist("rebuild-cardinality");
-    cfg.batch_size = p.get<uint32_t>("batch-size");
-    auto result = idx->vacuum(cfg);
-
-    std::cout << "vacuum: " << result.summaries_repaired
-              << " summaries repaired (" << result.leaves_scanned
-              << " leaves scanned)";
-    if (cfg.rebuild_cardinality)
-        std::cout << ", " << result.cardinality_entries_rebuilt
-                  << " cardinality entries rebuilt";
-    std::cout << " in " << std::fixed << std::setprecision(3)
-              << result.elapsed_sec << "s\n";
-    return 0;
-}
-
-// ---------------------------------------------------------------------------
-// tree-defrag: compact fragmented leaf extents + shrink file.
-// ---------------------------------------------------------------------------
-
-int cmd_tree_defrag(int argc, char* argv[]) {
-    using namespace sextant;
-
-    cmdline::parser p;
-    p.add<std::string>("index", 0, "Tree index file", true);
-    p.add("no-shrink", 0, "Skip file truncation");
-    p.add<uint32_t>("batch-size", 0, "Leaves per commit batch", false, 256);
-    p.add<std::string>("log-level", 0, "debug/info/warn/error", false, "info");
-    p.parse_check(argc, argv);
-
-    {
-        const auto lvl = p.get<std::string>("log-level");
-        if (lvl == "debug") set_log_level(LogLevel::Debug);
-        else if (lvl == "warn") set_log_level(LogLevel::Warn);
-        else if (lvl == "error") set_log_level(LogLevel::Error);
-    }
-
-    const std::string index_path = p.get<std::string>("index");
-
-    auto idx = tree::IVFTreeIndex::open(index_path, 0, 1, 0, /*writable=*/true);
-    tree::IVFTreeIndex::DefragConfig cfg;
-    cfg.shrink_file = !p.exist("no-shrink");
-    cfg.batch_size = p.get<uint32_t>("batch-size");
-    auto result = idx->defrag(cfg);
-
-    std::cout << "defrag: " << result.leaves_relocated
-              << " leaves relocated, " << result.pages_reclaimed
-              << " pages reclaimed in " << std::fixed << std::setprecision(3)
-              << result.elapsed_sec << "s\n";
-    return 0;
-}
-// trace: read an EngineTrace file and analyze scan-feedback probe traces.
-// Replays stop rules (fixed fractions, stall/kth thresholds) over the
-// per-query block sequences recorded by a full-probe run and reports
-// mean/p50/p99 probed fraction plus pq-level recall@k (with --ground-truth).
-// The replay semantics mirror search()'s feedback loop exactly.
 int cmd_trace(int argc, char* argv[]) {
     using namespace sextant;
 
@@ -2402,6 +2385,540 @@ int cmd_fsck(int argc, char* argv[]) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// tree-dump-decoded: reconstruct every stored vector of a tree (lossy codes
+// decoded through the leaf coder — the same path fetch_vector uses) and
+// write them as an fp32 .fbin INDEXED BY ROW ID: row r of the output is the
+// reconstruction of base row r. Closure-replicated slots decode the same
+// row; the first decoded copy wins and later copies are counted as
+// duplicates. Every row id 0..n-1 must be covered exactly once; a missing
+// row is an error.
+//
+// With --ref <original.fbin> a second, sequential pass compares each
+// reconstruction against the original vector and reports the aggregated
+// reconstruction error: mean/max L2 distance, mean cosine and the p50/p99
+// of the squared L2 error. The reference does NOT have to be the tree's
+// build input — against the ORIGINAL corpus it measures the compounding
+// error of a tree rebuilt from reconstructions (generation decay).
+//
+// --score-only skips the decode and just scores an existing --output
+// against --ref (no --index needed): e.g. to score a dump against both its
+// own build input and the original corpus.
+//
+// --no-vectors skips the file entirely (diagnostics only). With --ref the
+// reconstruction error is then computed in the same run: the tree is replayed
+// in row-id order through TreeSource and compared to the reference as it is
+// decoded — no 30 GB write. PREFER this, or `build-tree --input-tree <tree>`
+// for chains. The output (when requested) is streamed in row-id order
+// through TreeSource and written with the access layer's WriteSeq
+// (O_DIRECT, unit-aligned): no shared mmap, nothing in the page cache.
+// Memory: O(leaves + n × 16 B + threads × dim); the file output (when
+// requested) never sits in process RAM.
+// ---------------------------------------------------------------------------
+int cmd_tree_dump_decoded(int argc, char* argv[]) {
+    using namespace sextant;
+
+    cmdline::parser p;
+    p.add<std::string>("index", 0,
+                       "Tree index file (omit with --score-only)", false, "");
+    p.add<std::string>("output", 0, "Output .fbin (n × dim fp32, row-id indexed)",
+                       true);
+    p.add("score-only", 0,
+          "Do not decode: only score the existing --output against --ref");
+    p.add<std::string>("ref", 0,
+                       "Reference .fbin (n × dim) to score the reconstructions "
+                       "against (original base recommended)", false, "");
+    p.add<uint32_t>("threads", 0, "Decode threads (1 = deterministic order)",
+                    false, 1);
+    p.add("reencode-check", 0,
+          "Arm-A idempotency: for every leaf slot decode and RE-encode with "
+          "the leaf's own (frozen) quantizer; report the fraction of slots "
+          "whose code bytes change, split by rows held in exactly one leaf "
+          "vs closure-replicated rows, with the differing-slot magnitudes");
+    p.add<std::string>("codes-out", 0,
+          "Write per-row code diagnostics: header 'G0BC', u32 version=1, "
+          "u32 n, u32 dim, then n × {u64 code_hash, u32 leaf_id, u32 flags} "
+          "(row-id indexed; lowest leaf id holding the row wins; flags bit0 = "
+          "row replicated into >1 leaf, bit1 = re-encode changed the code "
+          "with --reencode-check). Code hash = FNV-1a 64 of the packed code "
+          "bytes: compare two files for per-generation code churn.",
+          false, "");
+    p.add("no-vectors", 0,
+          "Do not write the reconstruction .fbin (--output is still required "
+          "but ignored): only the --reencode-check / --codes-out diagnostics "
+          "are produced (no 30 GB write for a 10M-row tree).");
+    p.add("tier-info", 0,
+           "Print the tree's byte tiers (leaf extents = codes + row ids + "
+           "leaf headers + per-leaf state; nominal plane bytes; remainder = "
+           "routing nodes, centroids, global quantizer, bitmap, superblock) "
+           "and exit without decoding");
+    p.add<std::string>("quantizer-dump", 0,
+           "Write the tree's serialized GLOBAL quantizer state (level table "
+           "blob as stored in the tree; empty for local families) to <file> "
+           "so fitted parameters of two builds can be compared", false, "");
+    p.add("codes-raw", 0,
+          "With --codes-out: also store each row's raw packed code bytes "
+          "(record = {u64 hash, u32 leaf_id, u32 flags, code_size raw bytes}; "
+          "header version 2) so per-dimension nibble churn can be computed.");
+    p.add<std::string>("log-level", 0, "debug/info/warn/error", false, "warn");
+    p.add("io-stats", 0,
+        "Print the access-layer I/O counters of the tree reads (bytes, "
+        "over-read, in-flight, latency, ZFS direct/arc bytes).");
+    p.parse_check(argc, argv);
+
+    {
+        const auto lvl = p.get<std::string>("log-level");
+        if (lvl == "debug") set_log_level(LogLevel::Debug);
+        else if (lvl == "info") set_log_level(LogLevel::Info);
+        else if (lvl == "warn") set_log_level(LogLevel::Warn);
+        else if (lvl == "error") set_log_level(LogLevel::Error);
+    }
+
+    const std::string index_path = p.get<std::string>("index");
+    const std::string out_path = p.get<std::string>("output");
+    const std::string ref_path = p.get<std::string>("ref");
+    const uint32_t nthreads = std::max(1u, p.get<uint32_t>("threads"));
+    const bool score_only = p.exist("score-only");
+    const bool reencode = p.exist("reencode-check");
+    const bool no_vectors = p.exist("no-vectors");
+    const std::string codes_path = p.get<std::string>("codes-out");
+
+    std::unique_ptr<tree::IVFTreeIndex> idx;
+    uint32_t dim = 0;
+    uint64_t n = 0;
+    if (score_only) {
+        if (!ref_path.empty()) {
+            FbinHeader oh;
+            if (!read_fbin_header(out_path, oh))
+                throw Error(ErrorCode::IoError,
+                            "tree-dump-decoded: cannot read output " + out_path);
+            n = oh.n;
+            dim = oh.dim;
+        }
+    } else {
+    if (index_path.empty())
+        throw Error(ErrorCode::InvalidParam,
+                    "tree-dump-decoded: --index is required unless --score-only");
+    idx = tree::IVFTreeIndex::open(index_path);
+    dim = idx->dim();
+    n = idx->n_vectors();
+        if (p.exist("tier-info")) {
+            uint64_t leaf_pages = 0, max_count = 0;
+            const auto leaves = idx->debug_leaf_info();
+            for (const auto& e : leaves) {
+                leaf_pages += e.pages;
+                max_count = std::max<uint64_t>(max_count, e.count);
+            }
+            struct stat st;
+            const uint64_t file_bytes =
+                (::stat(index_path.c_str(), &st) == 0) ? static_cast<uint64_t>(st.st_size) : 0;
+            const uint64_t leaf_bytes = leaf_pages * tree::kPageSize;
+            // Routing plane: b1g = 16 B/vector (the default; the manifest's
+            // encoding is not exposed here, so this is nominal).
+            const uint64_t plane_bytes = 16 * n;
+            std::cout << "tiers: tree=" << index_path << " quantizer=" << idx->quantizer_type()
+                      << " n=" << n << " leaves=" << leaves.size()
+                      << " max_leaf_count=" << max_count
+                      << " code_size=" << idx->coder().code_size()
+                      << "\n  file_bytes=" << file_bytes
+                      << "  leaf_extent_bytes=" << leaf_bytes
+                      << " (" << 100.0 * leaf_bytes / std::max<uint64_t>(1, file_bytes)
+                      << "%, " << double(leaf_bytes) / n << " B/vector)"
+                      << "  plane_nominal_bytes=" << plane_bytes
+                      << "  other=" << (file_bytes > leaf_bytes + plane_bytes
+                                           ? file_bytes - leaf_bytes - plane_bytes : 0)
+                      << "  total_B/vector=" << double(file_bytes) / n << "\n";
+            return 0;
+        }
+        const std::string qdump = p.get<std::string>("quantizer-dump");
+        if (!qdump.empty()) {
+            std::vector<uint8_t> blob;
+            if (!idx->coder().serialize_global(blob))
+                throw Error(ErrorCode::InvalidParam,
+                            "tree-dump-decoded: quantizer '" + idx->quantizer_type() +
+                                "' stores no global state (per-leaf parameters)");
+            std::ofstream qf(qdump, std::ios::binary | std::ios::trunc);
+            qf.write(reinterpret_cast<const char*>(blob.data()),
+                     std::streamsize(blob.size()));
+            qf.flush();
+            if (!qf) throw Error(ErrorCode::IoError, "cannot write " + qdump);
+            std::cout << "quantizer: wrote " << blob.size() << " B of global state to "
+                      << qdump << "\n";
+        }
+    }
+    if (score_only && ref_path.empty())
+        throw Error(ErrorCode::InvalidParam,
+                    "tree-dump-decoded: --ref is required with --score-only");
+    if (n == 0)
+        throw Error(ErrorCode::CorruptIndex,
+                    "tree-dump-decoded: tree manifest has no row count; "
+                    "rebuild the tree to dump it");
+    if (n > UINT32_MAX)
+        throw Error(ErrorCode::InvalidParam,
+                    "tree-dump-decoded: .fbin supports at most 2^32-1 rows");
+
+    FbinHeader rh;
+    if (!ref_path.empty()) {
+        if (!read_fbin_header(ref_path, rh))
+            throw Error(ErrorCode::IoError,
+                        "tree-dump-decoded: cannot read reference " + ref_path);
+        if (rh.n != n || rh.dim != dim)
+            throw Error(ErrorCode::InvalidParam,
+                        "tree-dump-decoded: reference shape " +
+                        std::to_string(rh.n) + "x" + std::to_string(rh.dim) +
+                        " != reconstructions " + std::to_string(n) + "x" +
+                        std::to_string(dim) + "; pass the original base fbin");
+    }
+
+    io::ZfsIoStats zfs_before{};
+    if (!score_only) {
+    if (p.exist("io-stats")) { idx->sample_zfs(); zfs_before = idx->io_stats().zfs; }
+    const auto t_dump0 = std::chrono::steady_clock::now();
+    const auto leaves = idx->debug_leaf_info();
+    const uint64_t row_bytes = static_cast<uint64_t>(dim) * sizeof(float);
+    std::vector<std::atomic<uint8_t>> seen(static_cast<size_t>(n));  // zero-initialized
+    std::vector<std::atomic<uint64_t>> dups(nthreads);
+    for (auto& d : dups) d = 0;
+    std::atomic<uint64_t> slots{0};
+    std::atomic<bool> failed{false};
+
+    // --- Gate-0b code diagnostics (Arm A / churn) ---
+    const bool codes_mode = reencode || !codes_path.empty();
+    // Pass 1a: row ids of every leaf (one direct read per leaf; threads
+    // own disjoint leaf RANGES so every thread reads a page-ordered
+    // stream). Gives the per-row replication count (rows held by >1 leaf =
+    // closure replicas) and the coverage counters.
+    std::vector<std::vector<RowId>> leaf_rows(leaves.size());
+    {
+        const uint32_t nl = static_cast<uint32_t>(leaves.size());
+        auto rid_worker = [&](uint32_t tid) {
+            const uint32_t l0 = static_cast<uint32_t>(
+                static_cast<uint64_t>(nl) * tid / nthreads);
+            const uint32_t l1 = static_cast<uint32_t>(
+                static_cast<uint64_t>(nl) * (tid + 1) / nthreads);
+            for (uint32_t l = l0; l < l1; ++l) {
+                leaf_rows[l] = idx->debug_leaf_row_ids(l);
+                for (RowId r : leaf_rows[l]) {
+                    if (r < 0 || static_cast<uint64_t>(r) >= n) {
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    slots.fetch_add(1, std::memory_order_relaxed);
+                    if (seen[static_cast<size_t>(r)].exchange(1, std::memory_order_relaxed))
+                        dups[tid].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        };
+        std::vector<std::thread> pool;
+        for (uint32_t t = 1; t < nthreads; ++t) pool.emplace_back(rid_worker, t);
+        rid_worker(0);
+        for (auto& t : pool) t.join();
+    }
+    // Per-row replication count (rows held by >1 leaf = closure replicas).
+    std::vector<uint32_t> replica_count(static_cast<size_t>(n), 0);
+    if (codes_mode) {
+        for (const auto& rows : leaf_rows)
+            for (RowId r : rows) ++replica_count[static_cast<size_t>(r)];
+    }
+    // Per-row outputs (codes_mode): lowest leaf id wins for replicas; a
+    // mutex guards the replica path only (~15 % of slots).
+    std::vector<uint64_t> row_hash(static_cast<size_t>(n), 0);
+    std::vector<uint32_t> row_leaf(static_cast<size_t>(n), UINT32_MAX);
+    std::vector<uint8_t> row_diff(static_cast<size_t>(n), 0);
+    std::vector<uint8_t> row_rep_mismatch(static_cast<size_t>(n), 0);
+    const uint32_t cs_raw = idx->coder().code_size();
+    const bool raw = p.exist("codes-raw");
+    const uint32_t rec_bytes = raw ? 16 + cs_raw : 16;
+    std::vector<uint8_t> row_code(raw ? static_cast<size_t>(n) * cs_raw : 0);
+    std::mutex row_mu;
+    struct ReStats {
+        uint64_t single = 0, single_diff = 0, repl = 0, repl_diff = 0;
+        uint64_t repl_row_mismatch = 0;  // rows whose replicas' codes differ
+        double sum_margin = 0, max_margin = 0, sum_dist = 0;
+        uint64_t dist_hist[8] = {0};  // differing bytes: 1,2,3,4,5-8,9-16,17+
+    };
+    std::vector<ReStats> rs(nthreads);
+
+    // Pass 1b (codes_mode): decode + re-encode + hash every slot from the
+    // leaf in memory (one read per leaf, disjoint leaf ranges per thread).
+    if (codes_mode) {
+        const uint32_t nl = static_cast<uint32_t>(leaves.size());
+        auto worker = [&](uint32_t tid) {
+            const uint32_t l0 = static_cast<uint32_t>(
+                static_cast<uint64_t>(nl) * tid / nthreads);
+            const uint32_t l1 = static_cast<uint32_t>(
+                static_cast<uint64_t>(nl) * (tid + 1) / nthreads);
+            for (uint32_t l = l0; l < l1; ++l) {
+                if (failed.load(std::memory_order_relaxed)) return;
+                const auto& rids = leaf_rows[l];
+                if (!idx->debug_with_leaf(l, [&](const uint8_t* leaf_ptr) {
+                        // debug_leaf_codes_at decodes every slot, re-encodes
+                        // it with the leaf's own quantizer and hashes the
+                        // packed code.
+                        auto dc = idx->debug_leaf_codes_at(leaf_ptr);
+                        if (dc.row_ids.size() != rids.size()) { failed.store(true); return; }
+                        ReStats& st = rs[tid];
+                        for (size_t s = 0; s < rids.size(); ++s) {
+                            const size_t r = static_cast<size_t>(rids[s]);
+                            const bool replicated = replica_count[r] > 1;
+                            const bool diff = reencode && dc.code_dist[s] != 0;
+                            if (!replicated) { ++st.single; st.single_diff += diff; }
+                            else { ++st.repl; st.repl_diff += diff; }
+                            if (diff) {
+                                const uint32_t dd = dc.code_dist[s];
+                                st.sum_dist += dd;
+                                const int b = dd <= 4 ? static_cast<int>(dd) - 1
+                                    : dd <= 8 ? 4 : dd <= 16 ? 5 : 6;
+                                ++st.dist_hist[b];
+                                st.sum_margin += dc.margin[s];
+                                st.max_margin = std::max(st.max_margin, static_cast<double>(dc.margin[s]));
+                            }
+                            auto store = [&]() {
+                                row_hash[r] = dc.code_hash[s]; row_leaf[r] = l;
+                                row_diff[r] = diff;
+                                if (raw) std::memcpy(&row_code[r * cs_raw], &dc.codes[s * cs_raw], cs_raw);
+                            };
+                            if (!replicated) {
+                                store();
+                            } else {
+                                std::lock_guard<std::mutex> g(row_mu);
+                                if (row_leaf[r] != UINT32_MAX && row_leaf[r] != l &&
+                                    row_hash[r] != dc.code_hash[s])
+                                    row_rep_mismatch[r] = 1;
+                                if (l < row_leaf[r]) store();
+                            }
+                        }
+                    })) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        };
+        std::vector<std::thread> pool;
+        for (uint32_t t = 1; t < nthreads; ++t) pool.emplace_back(worker, t);
+        worker(0);
+        for (auto& t : pool) t.join();
+    }
+    if (failed.load())
+        throw Error(ErrorCode::IoError,
+                    "tree-dump-decoded: leaf pass failed (bad row id or slot) — output is incomplete");
+
+    // Pass 2 (vectors): the reconstructions streamed in ROW-ID order
+    // (TreeSource: page-ordered direct reads of the tree, lowest leaf wins
+    // for replicas = the --threads 1 output) into the output .fbin through
+    // the access layer's WriteSeq (O_DIRECT, unit-aligned; no shared mmap,
+    // nothing in the page cache).
+    if (!no_vectors) {
+        TreeSource tsrc(*idx, 16384);
+        io::IoConfig ocfg;
+        auto out_engine = io::open_engine(out_path, io::OpenMode::CreateTruncate, ocfg);
+        io::WriteSeq out(*out_engine, 0);
+        const uint32_t hdr[2] = {static_cast<uint32_t>(n), dim};
+        out.write(hdr, sizeof(hdr));
+        Chunk chunk;
+        uint64_t written = 0;
+        while (tsrc.next(chunk)) {
+            out.write(chunk.vectors, static_cast<size_t>(chunk.count) * row_bytes);
+            written += chunk.count;
+        }
+        out.flush();
+        out_engine->sync();
+        if (written != n)
+            throw Error(ErrorCode::IoError,
+                        "tree-dump-decoded: wrote " + std::to_string(written) +
+                        " rows, expected " + std::to_string(n));
+    }
+        uint64_t dup_total = 0;
+        for (const auto& d : dups) dup_total += d;
+        uint64_t missing = 0;
+        for (size_t r = 0; r < seen.size(); ++r) missing += (seen[r] == 0);
+        const double decode_secs =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dump0).count();
+        std::cout << "tree: " << index_path << " (quantizer=" << idx->quantizer_type()
+                  << ", dim=" << dim << ", leaves=" << leaves.size() << ")\n"
+                  << "rows: " << n << "  leaf slots: " << slots
+                  << "  duplicate slots (closure replicas): " << dup_total
+                  << "  missing rows: " << missing << "\n"
+                  << "leaf pass + vectors: " << std::fixed << std::setprecision(1)
+                  << decode_secs << "s  output: " << out_path
+                  << (no_vectors ? " (not written)" : "") << "\n";
+        if (idx->io_engine() && p.exist("io-stats")) {
+            idx->sample_zfs();
+            io::IoStatsSnapshot io_now = idx->io_stats();
+            io_now.zfs = io::zfs_delta(zfs_before, io_now.zfs);
+            print_io_stats("index", io_now, idx->resident_bytes());
+        }
+        if (missing != 0)
+            throw Error(ErrorCode::CorruptIndex,
+                        "tree-dump-decoded: " + std::to_string(missing) +
+                        " row ids are not stored in any leaf — coverage check failed");
+        if (codes_mode) {
+            ReStats tot;
+            for (const auto& st : rs) {
+                tot.single += st.single; tot.single_diff += st.single_diff;
+                tot.repl += st.repl; tot.repl_diff += st.repl_diff;
+                tot.repl_row_mismatch += st.repl_row_mismatch;
+                tot.sum_margin += st.sum_margin; tot.max_margin = std::max(tot.max_margin, st.max_margin);
+                tot.sum_dist += st.sum_dist;
+                for (int i = 0; i < 7; ++i) tot.dist_hist[i] += st.dist_hist[i];
+            }
+            for (size_t r = 0; r < n; ++r) tot.repl_row_mismatch += row_rep_mismatch[r] != 0;
+            if (reencode) {
+                const uint64_t all = tot.single + tot.repl;
+                const uint64_t alld = tot.single_diff + tot.repl_diff;
+                const double slots_n = std::max<uint64_t>(1, all);
+                std::cout << "re-encode check encode(decode(c)) vs c (leaf's own quantizer, no refit):\n"
+                          << "  slots: " << all << "  differing: " << alld
+                          << std::fixed << std::setprecision(6)
+                          << " (" << 100.0 * alld / slots_n << "%)\n"
+                          << "  rows in exactly 1 leaf: " << tot.single << " slots, differing "
+                          << tot.single_diff << " (" << 100.0 * tot.single_diff / std::max<uint64_t>(1, tot.single) << "%)\n"
+                          << "  closure-replicated rows: " << tot.repl << " slots, differing "
+                          << tot.repl_diff << " (" << 100.0 * tot.repl_diff / std::max<uint64_t>(1, tot.repl) << "%)\n"
+                          << "  replicated rows whose replica slots carry DIFFERENT codes: "
+                          << tot.repl_row_mismatch << "\n"
+                          << "  differing slots: mean differing bytes " << (alld ? tot.sum_dist / alld : 0.0)
+                          << "  hist [1,2,3,4,5-8,9-16,17+] = ";
+                for (int i = 0; i < 7; ++i) std::cout << tot.dist_hist[i] << (i < 6 ? "," : "");
+                std::cout << "\n  differing slots: max input-to-boundary margin "
+                          << tot.max_margin << "  mean "
+                          << (alld ? tot.sum_margin / alld : 0.0) << "\n";
+            }
+            if (!codes_path.empty()) {
+                const int cfd = ::open(codes_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+                if (cfd < 0)
+                    throw Error(ErrorCode::IoError, "tree-dump-decoded: cannot create " + codes_path);
+                std::vector<uint8_t> hdr(28);
+                std::memcpy(hdr.data(), "G0BC", 4);
+                const uint32_t v = raw ? 2u : 1u, n32 = static_cast<uint32_t>(n), cs32 = cs_raw, rb32 = rec_bytes;
+                std::memcpy(hdr.data() + 4, &v, 4);
+                std::memcpy(hdr.data() + 8, &n32, 4);
+                std::memcpy(hdr.data() + 12, &dim, 4);
+                std::memcpy(hdr.data() + 16, &cs32, 4);
+                std::memcpy(hdr.data() + 20, &rb32, 4);
+                uint64_t repl_rows = 0, diff_rows = 0;
+                std::vector<uint8_t> rec(static_cast<size_t>(rec_bytes) * static_cast<size_t>(n));
+                for (uint64_t r = 0; r < n; ++r) {
+                    const uint32_t flags = (replica_count[r] > 1 ? 1u : 0u) | (row_diff[r] ? 2u : 0u);
+                    repl_rows += (replica_count[r] > 1);
+                    diff_rows += (row_diff[r] != 0);
+                    uint8_t* rr = rec.data() + r * rec_bytes;
+                    std::memcpy(rr, &row_hash[r], 8);
+                    std::memcpy(rr + 8, &row_leaf[r], 4);
+                    std::memcpy(rr + 12, &flags, 4);
+                    if (raw) std::memcpy(rr + 16, &row_code[r * cs_raw], cs_raw);
+                }
+                uint64_t missing_leaf = 0;
+                for (uint64_t r = 0; r < n; ++r) missing_leaf += (row_leaf[r] == UINT32_MAX);
+                const auto write_all = [&](const uint8_t* p, size_t len) {
+                    while (len) {  // write(2) caps a single call near 2 GiB
+                        const ssize_t w = ::write(cfd, p, len);
+                        if (w <= 0) return false;
+                        p += w; len -= static_cast<size_t>(w);
+                    }
+                    return true;
+                };
+                if (!write_all(hdr.data(), hdr.size()) || !write_all(rec.data(), rec.size()))
+                    throw Error(ErrorCode::IoError, "tree-dump-decoded: short write on " + codes_path);
+                ::fsync(cfd); ::close(cfd);
+                std::cout << "codes: wrote " << codes_path << " (" << n << " rows, 16 B each; "
+                          << repl_rows << " rows in >1 leaf, "
+                          << (reencode ? std::to_string(diff_rows) + " rows whose code changed on re-encode" : "no re-encode check")
+                          << ")\n";
+                if (missing_leaf)
+                    throw Error(ErrorCode::CorruptIndex, "tree-dump-decoded: codes-out rows without leaf");
+            }
+        }
+    }  // !score_only
+
+    // Pass 2 (optional): score against the reference, both files streamed
+    // sequentially in row order (no random access, no full in-RAM copy).
+    if (!ref_path.empty()) {
+        constexpr uint64_t kChunkRows = 16384;  // 2 × 48 MiB at 768d
+        fbin_io::FbinReader ref_reader(ref_path);
+        if (ref_reader.header().n != n || ref_reader.header().dim != dim)
+            throw Error(ErrorCode::InvalidParam,
+                        "tree-dump-decoded: reference shape mismatch on " + ref_path);
+        // Rows come from the written file, or — with --no-vectors — straight
+        // from the tree in row-id order (nothing on disk). Both through the
+        // access layer (direct reads; no page cache).
+        std::unique_ptr<fbin_io::FbinReader> rec_reader;
+        std::unique_ptr<TreeSource> tsrc;
+        if (!score_only && no_vectors) {
+            tsrc = std::make_unique<TreeSource>(*idx, kChunkRows);
+            std::cout << "scoring on the fly (no output file): tree replayed in "
+                         "row-id order against " << ref_path << "\n";
+        } else {
+            rec_reader = std::make_unique<fbin_io::FbinReader>(out_path);
+        }
+        Chunk tchunk;
+        const size_t chunk = static_cast<size_t>(kChunkRows) * dim;
+        std::vector<float> a(chunk), b(chunk);
+        std::vector<double> sq_err;
+        sq_err.reserve(n);
+        double sum_sq = 0, sum_l2 = 0, sum_cos = 0, sum_norm = 0, max_sq = 0;
+        // Reconstruction digest (row-id order, fp32 bits of every coordinate):
+        // two trees with the same digest decode to bit-identical vectors.
+        uint64_t recon_digest = 1469598103934665603ULL;
+        for (uint64_t r0 = 0; r0 < n; r0 += kChunkRows) {
+            const uint64_t rows = std::min(kChunkRows, n - r0);
+            ref_reader.read_rows(r0, rows, a.data());
+            const float* yall = b.data();
+            if (tsrc) {
+                if (!tsrc->next(tchunk) || tchunk.count != rows)
+                    throw Error(ErrorCode::CorruptIndex,
+                                "tree-dump-decoded: tree replay ended at row " +
+                                std::to_string(r0));
+                yall = tchunk.vectors;
+            } else {
+                rec_reader->read_rows(r0, rows, b.data());
+            }
+            for (uint64_t i = 0; i < rows; ++i) {
+                const float* x = &a[i * dim];
+                const float* y = &yall[i * dim];
+                double dot = 0, xx = 0, yy = 0, sq = 0;
+                for (uint32_t d = 0; d < dim; ++d) {
+                    const double diff = static_cast<double>(x[d]) - y[d];
+                    dot += x[d] * y[d];
+                    xx += x[d] * x[d];
+                    yy += y[d] * y[d];
+                    sq += diff * diff;
+                }
+                if (tsrc) {
+                    for (uint32_t d = 0; d < dim; ++d) {
+                        uint32_t bits;
+                        std::memcpy(&bits, &y[d], sizeof(bits));
+                        recon_digest = (recon_digest ^ bits) * 1099511628211ULL;
+                    }
+                }
+                sq_err.push_back(sq);
+                sum_sq += sq;
+                sum_l2 += std::sqrt(sq);
+                max_sq = std::max(max_sq, sq);
+                sum_cos += (xx > 0 && yy > 0) ? dot / std::sqrt(xx * yy) : 1.0;
+                sum_norm += std::sqrt(yy);
+            }
+        }
+        std::sort(sq_err.begin(), sq_err.end());
+        const auto pct = [&](double q) {
+            return sq_err[std::min(sq_err.size() - 1,
+                                   static_cast<size_t>(q * (sq_err.size() - 1)))];
+        };
+        std::cout << std::fixed << std::setprecision(5)
+                  << "reconstruction error vs " << ref_path << " (n=" << n << "):\n"
+                  << "  mean L2: " << sum_l2 / n
+                  << "  mean L2^2: " << sum_sq / n
+                  << "  max L2^2: " << max_sq << "\n"
+                  << "  L2^2 p50: " << pct(0.50) << "  p99: " << pct(0.99) << "\n"
+                  << "  mean cosine(recon, orig): " << sum_cos / n
+                  << "  mean |recon|: " << sum_norm / n << "\n";
+        if (tsrc)
+            std::cout << "  recon digest (row-id order, fp32 bits): "
+                      << std::hex << recon_digest << std::dec << "\n";
+    }
+    return 0;
+}
+
 void print_usage() {
     std::cerr << sextant::version_string("sextant") << "\n\n"
               << "Usage: sextant <command> [options]\n"
@@ -2412,8 +2929,6 @@ void print_usage() {
               << "              --index --query --topk --n-probe --fastscan-w\n"
               << "              --adaptive-probe-gap --ground-truth --threads\n"
               << "              --search-threads (within-query leaf-parallel scan)\n"
-              << "  plane-attach (internal/experimental) Attach a routing plane to a built\n"
-              << "              plane-less tree index. --index --base --enc --rank\n"
               << "  sweep       n-probe × W recall/QPS grid with shared scans\n"
               << "             (one scan per n-probe serves all W)\n"
               << "             --pq-segments --pq-bits --pq-max-distortion --threads\n"
@@ -2423,14 +2938,9 @@ void print_usage() {
               << "  trace      Analyze an EngineTrace file: replay scan-feedback\n"
               << "             stop rules (fixed/stall/kth grids), report fraction\n"
               << "             distribution + pq-recall (--ground-truth)\n"
-              << "  tree-insert  (internal/experimental) Batch-insert vectors (.fbin) into a tree index.\n"
-              << "              --index --vectors --start-row-id\n"
-              << "  tree-delete  (internal/experimental) Delete vectors by row ID from a tree index.\n"
-              << "              --index --row-ids --format (text|binary)\n"
-              << "  tree-vacuum (internal/experimental) Repair stale filter summaries after deletes.\n"
-              << "              --index --rebuild-cardinality --batch-size\n"
-              << "  tree-defrag (internal/experimental) Compact fragmented leaf extents + shrink file.\n"
-              << "              --index --no-shrink --batch-size\n"
+              << "  tree-dump-decoded (internal/experimental) Decode every stored vector\n"
+              << "              (lossy codes) to a row-id-indexed fp32 .fbin; optional --ref\n"
+              << "              scores reconstruction error. --index --output --ref --threads\n"
               << "  fsck       Check a tree index file. --repair rebuilds the bitmap/free-list.\n";
 }
 
@@ -2467,20 +2977,12 @@ int main(int argc, char* argv[]) {
     try {
         if (cmd == "build-tree" || cmd == "build-tree-pca") {
             return cmd_build_tree_pca(sub_argc, sub_argv.data());
-        } else if (cmd == "plane-attach") {
-            return cmd_plane_attach(sub_argc, sub_argv.data());
         } else if (cmd == "tree-search") {
             return cmd_tree_search(sub_argc, sub_argv.data());
         } else if (cmd == "sweep") {
             return cmd_sweep(sub_argc, sub_argv.data());
-        } else if (cmd == "tree-insert") {
-            return cmd_tree_insert(sub_argc, sub_argv.data());
-        } else if (cmd == "tree-delete") {
-            return cmd_tree_delete(sub_argc, sub_argv.data());
-        } else if (cmd == "tree-vacuum") {
-            return cmd_tree_vacuum(sub_argc, sub_argv.data());
-        } else if (cmd == "tree-defrag") {
-            return cmd_tree_defrag(sub_argc, sub_argv.data());
+        } else if (cmd == "tree-dump-decoded") {
+            return cmd_tree_dump_decoded(sub_argc, sub_argv.data());
         } else if (cmd == "trace") {
             return cmd_trace(sub_argc, sub_argv.data());
         } else if (cmd == "fsck") {

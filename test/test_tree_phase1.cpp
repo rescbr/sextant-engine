@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
 #include "fbin_source.hpp"
+#include "engine/memory_source.hpp"
+#include "tree_source.hpp"
 #include "tree/ivf_tree_index.hpp"
 #include "sextant/config.hpp"
 #include "sextant/metrics.hpp"
@@ -544,6 +546,123 @@ TEST(IVFTreeIndex, DepthThreeParityWithDepthTwo) {
     EXPECT_GT(d3, 0.3f);
 
     std::filesystem::remove(base_path);
+}
+
+
+// ===========================================================================
+// TreeSource (gate-0c): replay a tree's reconstructions as a build input
+// ===========================================================================
+
+/// Every row's reconstruction decoded from its LOWEST leaf id (the copy
+/// TreeSource must hand out), gathered through the public debug API.
+static std::vector<float> lowest_leaf_decodes(const IVFTreeIndex& idx,
+                                              uint32_t dim, uint64_t n) {
+    std::vector<float> out(static_cast<size_t>(n) * dim, 0.f);
+    std::vector<uint8_t> have(static_cast<size_t>(n), 0);
+    std::vector<float> v(dim);
+    const auto leaves = idx.debug_leaf_info();
+    for (uint32_t l = 0; l < leaves.size(); ++l) {
+        if (!leaves[l].count) continue;
+        const auto rids = idx.debug_leaf_row_ids(l);
+        for (uint32_t s = 0; s < rids.size(); ++s) {
+            const size_t r = static_cast<size_t>(rids[s]);
+            if (have[r]) continue;
+            EXPECT_TRUE(idx.debug_decode_leaf_slot(l, s, v.data()));
+            std::memcpy(&out[r * dim], v.data(), dim * sizeof(float));
+            have[r] = 1;
+        }
+    }
+    for (uint8_t h : have) EXPECT_EQ(1u, h);
+    return out;
+}
+
+static std::string build_small(const std::string& name, const std::string& fbin,
+                               const std::string& family) {
+    const std::string tree = (std::filesystem::temp_directory_path() / name).string();
+    std::filesystem::remove(tree);
+    IVFTreeIndex::BuildConfig cfg;
+    cfg.num_threads = 1;  // deterministic build
+    cfg.leaf_capacity = 400;
+    cfg.params.quantizer_type = family;
+    ([&] { FbinSource s(fbin); IVFTreeIndex::build_streaming_pca(s, tree, cfg); }());
+    return tree;
+}
+
+TEST(TreeSource, ReplaysEveryRowOnceInRowIdOrder) {
+    const uint64_t n = 3000;
+    const uint32_t dim = 32;
+    const std::string base = write_test_fbin("tree_source_base.fbin", n, dim,
+                                             /*n_clusters=*/25, /*seed=*/7);
+    const std::string tree = build_small("tree_source_t0.tree", base, "scalar_shape");
+    auto idx = IVFTreeIndex::open(tree);
+    ASSERT_GT(idx->n_leaves(), 3u);
+    const auto want = lowest_leaf_decodes(*idx, dim, n);
+    TreeSource src(*idx, 137);  // odd chunk size: partial chunks + several resets
+    EXPECT_EQ(n, src.count());
+    EXPECT_EQ(dim, src.dim());
+    EXPECT_TRUE(src.path().empty());
+    for (int pass = 0; pass < 2; ++pass) {
+        uint64_t r = 0;
+        Chunk c;
+        while (src.next(c)) {
+            for (uint32_t i = 0; i < c.count; ++i, ++r) {
+                EXPECT_EQ(r, static_cast<uint64_t>(c.row_ids[i]));
+                EXPECT_EQ(0, std::memcmp(c.vectors + size_t(i) * dim, &want[r * dim],
+                                         dim * sizeof(float)));
+            }
+        }
+        EXPECT_EQ(n, r);
+        Chunk eof;
+        EXPECT_FALSE(src.next(eof));
+        src.reset();
+    }
+    std::filesystem::remove(tree);
+    std::filesystem::remove(base);
+}
+
+// The point of TreeSource: a rebuild fed from the tree must be the same tree
+// as a rebuild fed from the decoded vectors (what a decoded .fbin would hold).
+TEST(TreeSource, RebuildFromTreeEqualsRebuildFromDecodedVectors) {
+    const uint64_t n = 3000;
+    const uint32_t dim = 32;
+    const std::string base = write_test_fbin("tree_source_chain.fbin", n, dim,
+                                             /*n_clusters=*/25, /*seed=*/11);
+    for (const char* family : {"scalar_shape", "local_scalar"}) {
+        SCOPED_TRACE(family);
+        const std::string t0p = build_small("tree_source_c0.tree", base, family);
+        auto t0 = IVFTreeIndex::open(t0p);
+        IVFTreeIndex::BuildConfig cfg;
+        cfg.num_threads = 1;
+        cfg.leaf_capacity = 400;
+        cfg.params.quantizer_type = family;
+        const std::string t1p = (std::filesystem::temp_directory_path() / "tree_source_c1.tree").string();
+        const std::string t2p = (std::filesystem::temp_directory_path() / "tree_source_c2.tree").string();
+        std::filesystem::remove(t1p);
+        std::filesystem::remove(t2p);
+        ([&] { TreeSource s(*t0); IVFTreeIndex::build_streaming_pca(s, t1p, cfg); }());
+        const auto dec = lowest_leaf_decodes(*t0, dim, n);
+        ([&] { MemorySource s(dec.data(), n, dim); IVFTreeIndex::build_streaming_pca(s, t2p, cfg); }());
+        auto t1 = IVFTreeIndex::open(t1p);
+        auto t2 = IVFTreeIndex::open(t2p);
+        ASSERT_EQ(t1->n_leaves(), t2->n_leaves());
+        std::vector<uint64_t> h1(n), h2(n);
+        for (uint32_t l = 0; l < t1->n_leaves(); ++l) {
+            const auto a = t1->debug_leaf_codes(l);
+            const auto b = t2->debug_leaf_codes(l);
+            ASSERT_EQ(a.row_ids.size(), b.row_ids.size());
+            for (size_t i = 0; i < a.row_ids.size(); ++i) {
+                h1[a.row_ids[i]] = a.code_hash[i];
+                h2[b.row_ids[i]] = b.code_hash[i];
+                EXPECT_EQ(a.codes[i * a.codes.size() / a.row_ids.size()],
+                          b.codes[i * b.codes.size() / b.row_ids.size()]);
+            }
+        }
+        EXPECT_EQ(h1, h2);  // every row carries the same code in both rebuilds
+        std::filesystem::remove(t0p);
+        std::filesystem::remove(t1p);
+        std::filesystem::remove(t2p);
+    }
+    std::filesystem::remove(base);
 }
 
 }  // namespace

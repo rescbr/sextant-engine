@@ -122,14 +122,27 @@ uint64_t LocalPqCoder::flush_leaf(const LeafFlushInput& in,
         f32vecs[i] = static_cast<float>(in.fp16_vecs[i]);
     std::vector<uint8_t> codes(static_cast<size_t>(in.count) * cs);
     PqQuantizer local_q(MetricKind::L2Sq, dim, params_.m4, params_.pq_bits, 42);
+    // Gate-0b anchoring: reuse the matched previous-generation leaf's
+    // centroid + codebook verbatim (the grid) and encode this leaf's rows
+    // about THAT centroid. Otherwise train on this build's input.
+    std::vector<float> cent(in.centroid_f32, in.centroid_f32 + dim);
+    if (in.anchor_leaf) {
+        const auto* alh = reinterpret_cast<const TreeLeafHeader*>(in.anchor_leaf);
+        if (alh->m4 != params_.m4 || alh->pq_bits != params_.pq_bits)
+            throw std::runtime_error("local_pq anchor: leaf geometry mismatch");
+        local_q.set_codebook_data(reinterpret_cast<const float*>(
+            in.anchor_leaf + alh->codebook_offset));
+        std::memcpy(cent.data(), in.anchor_leaf + alh->centroid_offset,
+                    dim * sizeof(float));
+    }
     {
         std::vector<float> residuals(static_cast<size_t>(in.count) * dim);
         for (uint32_t i = 0; i < in.count; ++i)
             for (uint16_t d = 0; d < dim; ++d)
                 residuals[static_cast<size_t>(i) * dim + d] =
-                    f32vecs[static_cast<size_t>(i) * dim + d] -
-                    in.centroid_f32[d];
-        local_q.train(residuals.data(), in.count);
+                    f32vecs[static_cast<size_t>(i) * dim + d] - cent[d];
+        if (!in.anchor_leaf)
+            local_q.train(residuals.data(), in.count);
         for (uint32_t i = 0; i < in.count; ++i)
             local_q.encode(residuals.data() + static_cast<size_t>(i) * dim,
                            codes.data() + static_cast<size_t>(i) * cs);
@@ -141,7 +154,7 @@ uint64_t LocalPqCoder::flush_leaf(const LeafFlushInput& in,
     lh->codebook_offset =
         static_cast<uint32_t>(local_codebook_offset(in.summary_size, dim));
     std::memcpy(leaf_out + local_centroid_offset(in.summary_size),
-                in.centroid_f32, dim * sizeof(float));
+                cent.data(), dim * sizeof(float));
     const uint32_t K = local_q.K();
     const uint32_t sub_dim = local_q.sub_dim();
     const uint64_t cb_bytes =
@@ -347,6 +360,22 @@ float LocalPqCoder::rerank_with(const float* query, const uint8_t* leaf,
     return (params_.metric == MetricKind::InnerProduct)
         ? -simd::dot_f32(query, dec.data(), params_.dim)
         : simd::l2sq_f32(query, dec.data(), params_.dim);
+}
+
+void LocalPqCoder::encode_with_leaf(const uint8_t* leaf, const float* vec,
+                                   uint8_t* code_out) const {
+    // Same as append_encode: residual about the leaf's frozen centroid,
+    // encoded with the leaf's frozen codebook (no refit).
+    const auto* lh = reinterpret_cast<const TreeLeafHeader*>(leaf);
+    PqQuantizer leaf_q(MetricKind::L2Sq, params_.dim, lh->m4, lh->pq_bits, 0);
+    leaf_q.set_codebook_data(reinterpret_cast<const float*>(
+        leaf + lh->codebook_offset));
+    const float* centroid = reinterpret_cast<const float*>(
+        leaf + lh->centroid_offset);
+    std::vector<float> residual(params_.dim);
+    for (uint16_t d = 0; d < params_.dim; ++d)
+        residual[d] = vec[d] - centroid[d];
+    leaf_q.encode(residual.data(), code_out);
 }
 
 void LocalPqCoder::decode_one(const uint8_t* leaf, uint32_t local_idx,

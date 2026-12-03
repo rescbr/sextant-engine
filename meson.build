@@ -241,12 +241,11 @@ carquet_dep = carquet_proj.get_variable('carquet_dep')
 engine_inc = include_directories('include')
 src_inc = include_directories('src')
 
+# I/O access layer (O_DIRECT engine, aligned buffer pool). Built first so the
+# engine library can link it.
+subdir('src/io')
+
 engine_sources = [
-    'src/storage/direct_io.cpp',
-    'src/storage/buffered_io.cpp',
-    'src/storage/block_allocator.cpp',
-    'src/storage/block_buffer_pool.cpp',
-    'src/storage/block_cache.cpp',
     'src/quant/pq_quantizer.cpp',
     'src/quant/anisotropic_pq_quantizer.cpp',
     'src/quant/product_residual_quantizer.cpp',
@@ -266,7 +265,6 @@ engine_sources = [
     'src/tree/scan_pool.cpp',
     'src/tree/ivf_tree_search.cpp',
     'src/tree/ivf_tree_plane.cpp',
-    'src/tree/ivf_tree_mutate.cpp',
     'src/tree/leaf_extent_cache.cpp',
     'src/tree/batch_scheduler.cpp',
     'src/tree/coders/coder_factory.cpp',
@@ -308,6 +306,7 @@ endif
 sextant_lib = static_library('sextant',
     engine_sources,
     objects: sve2_objects,
+    link_with: sextant_io_lib,
     include_directories: [engine_inc, src_inc, third_party_inc],
     dependencies: [nsync_dep, spdlog_dep, cpptoml_dep, cpptrace_dep],
     install: false,
@@ -316,7 +315,7 @@ sextant_lib = static_library('sextant',
 sextant_dep = declare_dependency(
     link_with: sextant_lib,
     include_directories: [engine_inc, src_inc],
-    dependencies: [nsync_dep, spdlog_dep, cpptoml_dep, cpptrace_dep],
+    dependencies: [nsync_dep, spdlog_dep, cpptoml_dep, cpptrace_dep, sextant_io_dep],
 )
 
 # --- Source adapters (FbinSource, MemSource) ---------------------------------
@@ -325,7 +324,7 @@ sextant_dep = declare_dependency(
 sources_inc = include_directories('sources')
 
 sextant_sources_lib = static_library('sextant_sources',
-    ['sources/fbin_source.cpp', 'sources/mem_source.cpp',
+    ['sources/fbin_source.cpp', 'sources/mem_source.cpp', 'sources/tree_source.cpp',
     'sources/push_source.cpp',
      'sources/parquet_source.cpp',
      'sources/parquet_glob_source.cpp'],

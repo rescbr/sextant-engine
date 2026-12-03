@@ -170,9 +170,20 @@ uint64_t LocalScalarCoder::flush_leaf(const LeafFlushInput& in,
                                       uint8_t* leaf_out) {
     const uint16_t dim = params_.dim;
     const uint32_t cs = code_size();
-    // Fit per-leaf uniform levels from the raw FP16 vectors, then encode.
+    // Fit per-leaf uniform levels from the raw FP16 vectors, then encode —
+    // or, under gate-0b anchoring, reuse the matched previous-generation
+    // leaf's ruler verbatim (the grid does not depend on this build's input).
     std::vector<float16_t> lo(dim), steps(dim);
-    {
+    if (in.anchor_leaf) {
+        const auto* alh = reinterpret_cast<const TreeLeafHeader*>(in.anchor_leaf);
+        std::memcpy(lo.data(),
+                    in.anchor_leaf + lsc_levels_offset(alh->summary_size),
+                    dim * sizeof(float16_t));
+        std::memcpy(steps.data(),
+                    in.anchor_leaf + lsc_levels_offset(alh->summary_size) +
+                        static_cast<uint64_t>(dim) * sizeof(float16_t),
+                    dim * sizeof(float16_t));
+    } else {
         std::vector<float> f32vecs(static_cast<size_t>(in.count) * dim);
         for (size_t i = 0; i < f32vecs.size(); ++i)
             f32vecs[i] = static_cast<float>(in.fp16_vecs[i]);
@@ -209,6 +220,44 @@ uint64_t LocalScalarCoder::flush_leaf(const LeafFlushInput& in,
     return lsc_codes_offset(in.summary_size, dim) +
            static_cast<uint64_t>(in.count) * cs +
            scalar_bias_bytes(in.count, params_.has_ip_bias);
+}
+
+// --- gate-0b: encode(decode(c)) idempotency against the leaf's own ruler ---
+
+void LocalScalarCoder::encode_with_leaf(const uint8_t* leaf, const float* vec,
+                                        uint8_t* code_out) const {
+    const auto* lh = reinterpret_cast<const TreeLeafHeader*>(leaf);
+    const float16_t* lo16 = reinterpret_cast<const float16_t*>(
+        leaf + lsc_levels_offset(lh->summary_size));
+    const float16_t* st16 = lo16 + params_.dim;
+    encode_one(vec, params_.dim, lo16, st16, code_out, nullptr, false);
+}
+
+float LocalScalarCoder::roundtrip_margin(const uint8_t* leaf,
+                                         const uint8_t* before,
+                                         const uint8_t* after,
+                                         const float* vec) const {
+    // Ruler c = round((x - lo) / step): the decision boundaries sit at
+    // lo + step·(c ± 0.5). Margin = min over changed dims of |x_d - boundary|.
+    const auto* lh = reinterpret_cast<const TreeLeafHeader*>(leaf);
+    const float16_t* lo16 = reinterpret_cast<const float16_t*>(
+        leaf + lsc_levels_offset(lh->summary_size));
+    const float16_t* st16 = lo16 + params_.dim;
+    float best = 0.f;
+    for (uint16_t d = 0; d < params_.dim; ++d) {
+        const uint8_t byte = before[d / 2];
+        const uint32_t cb = (d % 2 == 0) ? (byte & 0xF) : (byte >> 4);
+        const uint8_t byte_a = after[d / 2];
+        const uint32_t ca = (d % 2 == 0) ? (byte_a & 0xF) : (byte_a >> 4);
+        if (cb == ca) continue;
+        const float lo_d = static_cast<float>(lo16[d]);
+        const float st_d = static_cast<float>(st16[d]);
+        float m = std::numeric_limits<float>::max();
+        if (cb > 0) m = std::min(m, std::fabs(vec[d] - (lo_d + st_d * (cb - 0.5f))));
+        if (cb < 15) m = std::min(m, std::fabs(vec[d] - (lo_d + st_d * (cb + 0.5f))));
+        best = std::max(best, m == std::numeric_limits<float>::max() ? 0.f : m);
+    }
+    return best;
 }
 
 // --- search ---

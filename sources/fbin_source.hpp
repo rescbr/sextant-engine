@@ -8,10 +8,16 @@
 /// .ibin: int8 values (cast to float on read, Issue 39 — NO normalization).
 /// .bbin/.bvecs: uint8 values (cast to float on read).
 ///
-/// Regular buffered open()/read() — input data is a sequential scan, not
-/// direct-IO. The Engine drives the pull loop via next().
+/// Every byte goes through the I/O access layer (`sextant::io`: O_DIRECT
+/// into an aligned pool buffer, then one memcpy into the chunk buffer) —
+/// the input file never enters the page cache or the ZFS ARC. Chunks are
+/// read one whole range at a time (chunk-sized request, page-rounded).
+/// The Engine drives the pull loop via next().
 
+#include "io/engine.hpp"
 #include "sextant/vector_source.hpp"
+
+#include <memory>
 
 #include <atomic>
 #include <chrono>
@@ -46,7 +52,8 @@ private:
     static ElemType infer_type(const std::string& path);
 
     std::string path_;
-    int fd_ = -1;
+    std::unique_ptr<io::Engine> io_;   // O_DIRECT handle (never mmapped)
+    uint64_t file_pages_ = 0;           // file size rounded up to pages
     ElemType type_ = ElemType::Float32;
     uint32_t dim_ = 0;
     uint64_t count_ = 0;
@@ -81,8 +88,10 @@ private:
     std::string pf_err_;
 
     /// Blocking read of `n` vectors at global index `at` into buffer
-    /// `buf` (pread-based: safe to call from the prefetch thread).
+    /// `buf` (one direct read: safe to call from the prefetch thread).
     void read_chunk(int buf, uint64_t at, uint32_t n);
+    /// Whole pages [pg0, pg1) of the file into a pooled buffer.
+    io::Buf read_range_(uint64_t pg0, uint64_t pg1) const;
 
 public:
     // --- I/O observability (relaxed atomics; monotone counters read by
@@ -95,6 +104,11 @@ public:
     }
     uint64_t bytes_read() const override {
         return bytes_read_.load(std::memory_order_relaxed);
+    }
+    /// Access-layer counters of this source's engine (bytes, over-read,
+    /// latency, in-flight) — the --io-stats line of build-tree.
+    io::IoStatsSnapshot io_stats() const {
+        return io_ ? io_->stats() : io::IoStatsSnapshot{};
     }
 
 private:

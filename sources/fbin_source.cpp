@@ -8,14 +8,19 @@
 
 #include <spdlog/spdlog.h>
 
-#include <fcntl.h>
-#include <unistd.h>
+#include <filesystem>
 
 #include <algorithm>
 #include <cstring>
+#include <cstring>
+#include <span>
 #include <string>
 
 namespace sextant {
+
+namespace {
+constexpr uint64_t kFbinPage = 4096;  // page granularity of the access layer
+}  // namespace
 
 FbinSource::ElemType FbinSource::infer_type(const std::string& path) {
     // Case-insensitive extension check.
@@ -41,26 +46,23 @@ FbinSource::FbinSource(const std::string& path, uint32_t chunk_size)
         chunk_size_ = kDefaultChunkSize;
     }
 
-    fd_ = ::open(path.c_str(), O_RDONLY);
-    if (fd_ < 0) {
+    try {
+        io_ = io::open_engine(path, io::OpenMode::ReadOnly);
+    } catch (const Error& e) {
         throw Error(ErrorCode::IoError,
-                    "FbinSource: failed to open '" + path + "': " +
-                        std::strerror(errno));
+                    "FbinSource: cannot open '" + path + "' for direct I/O: " +
+                        e.what());
     }
+    file_pages_ = (std::filesystem::file_size(path) + kFbinPage - 1) / kFbinPage;
 
-    // Read the 8-byte header: [n:u32][dim:u32], little-endian.
-    uint8_t hdr[8];
-    ssize_t got = ::read(fd_, hdr, sizeof(hdr));
-    if (got != static_cast<ssize_t>(sizeof(hdr))) {
-        throw Error(ErrorCode::CorruptIndex,
-                    "FbinSource: short header read on '" + path + "'");
-    }
+    // Read the 8-byte header: [n:u32][dim:u32], little-endian (first
+    // page through the access layer).
     uint32_t n = 0, d = 0;
-    std::memcpy(&n, hdr, sizeof(n));
-    std::memcpy(&d, hdr + 4, sizeof(d));
-    if (n == 0 || d == 0) {
-        throw Error(ErrorCode::CorruptIndex,
-                    "FbinSource: zero n or dim in header of '" + path + "'");
+    {
+        io::Buf page = read_range_(0, 1);
+        std::memcpy(&n, page.data(), sizeof(n));
+        std::memcpy(&d, page.data() + 4, sizeof(d));
+        page.unpin();
     }
     count_ = n;
     dim_ = d;
@@ -77,21 +79,13 @@ FbinSource::FbinSource(const std::string& path, uint32_t chunk_size)
             raw_buf_[b].resize(static_cast<size_t>(chunk_size_) * dim_);
     }
 
-    spdlog::debug("FbinSource: opened '{}' n={} dim={} type={}", path, n, d,
+    spdlog::debug("FbinSource: opened '{}' n={} dim={} type={} (direct I/O)", path, n, d,
                   type_ == ElemType::Float32  ? "f32"
                   : type_ == ElemType::Int8   ? "i8"
                                               : "u8");
 }
 
-FbinSource::~FbinSource() {
-    if (pf_live_) {
-        pf_thread_.join();
-        pf_live_ = false;
-    }
-    if (fd_ >= 0) {
-        ::close(fd_);
-    }
-}
+FbinSource::~FbinSource() = default;
 
 void FbinSource::reset() {
     if (pf_live_) {
@@ -103,25 +97,42 @@ void FbinSource::reset() {
     cursor_ = 0;
 }
 
+/// One direct read of whole pages [pg0, pg1) into a pooled buffer (the
+/// caller owns the pin).
+io::Buf FbinSource::read_range_(uint64_t pg0, uint64_t pg1) const {
+    pg1 = std::min(pg1, file_pages_);
+    io::Buf b = io_->pool().allocate(static_cast<uint32_t>((pg1 - pg0) * kFbinPage));
+    std::vector<io::ReadReq> reqs{
+        io::ReadReq{pg0 * kFbinPage, static_cast<uint32_t>((pg1 - pg0) * kFbinPage), &b}};
+    io_->submit(reqs);
+    std::vector<io::ReadDone> done(1);
+    size_t got = 0;
+    while (got < 1 && io_->reap(1, std::span(done.data(), 1)) > 0) ++got;
+    io_->wait_all();
+    if (got != 1)
+        throw Error(ErrorCode::IoError,
+                    "FbinSource: incomplete read on '" + path_ + "'");
+    return b;
+}
+
 void FbinSource::read_chunk(int buf, uint64_t at, uint32_t n) {
     const bool f32 = type_ == ElemType::Float32;
     const size_t want_bytes = f32
         ? static_cast<size_t>(n) * dim_ * sizeof(float)
         : static_cast<size_t>(n) * dim_;
     const uint64_t off = data_offset_ + at * dim_ * (f32 ? 4ULL : 1ULL);
+    // Page-rounded window around [off, off + want_bytes): one request,
+    // never a sub-unit device read.
+    const uint64_t pg0 = off / kFbinPage;
+    const uint64_t pg1 = (off + want_bytes + kFbinPage - 1) / kFbinPage;
+    io::Buf raw = read_range_(pg0, pg1);
+    const uint64_t inset = off - pg0 * kFbinPage;
     uint8_t* dst = f32
         ? reinterpret_cast<uint8_t*>(vec_buf_[buf].data())
         : raw_buf_[buf].data();
-    size_t got = 0;
-    while (got < want_bytes) {
-        ssize_t r = ::pread(fd_, dst + got, want_bytes - got,
-                            static_cast<off_t>(off + got));
-        if (r <= 0) {
-            throw Error(ErrorCode::CorruptIndex,
-                        "FbinSource: unexpected EOF on '" + path_ + "'");
-        }
-        got += static_cast<size_t>(r);
-    }
+    std::memcpy(dst, raw.data() + inset, want_bytes);
+    raw.unpin();
+    io_->pool().quiesce();
     bytes_read_.fetch_add(want_bytes, std::memory_order_relaxed);
     if (!f32) {
         const size_t elems = static_cast<size_t>(n) * dim_;

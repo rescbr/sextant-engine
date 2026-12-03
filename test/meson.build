@@ -7,9 +7,6 @@ test_inc = include_directories('../include', '../src', '../third_party',
     is_system: true)
 
 test_sources = [
-    'test_storage.cpp',
-    'test_block_cache.cpp',
-    'test_wtinylfu.cpp',
     'test_pq_quantizer.cpp',
     'test_prq_quantizer.cpp',
     'test_pq_fastscan.cpp',
@@ -21,9 +18,7 @@ test_sources = [
     'test_tree_estimator.cpp',
     'test_tree_filter.cpp',
     'test_fsck.cpp',
-    'test_tree_insert_delete.cpp',
     'test_parquet_source.cpp',
-    'test_vacuum_defrag.cpp',
     'test_quantizer_families.cpp',
     'test_simd_x86.cpp',
     'test_leaf_cache.cpp',
@@ -41,19 +36,41 @@ foreach src : test_sources
         include_directories: [test_inc, sources_inc],
         cpp_args: ['-DSEXTANT_SOURCE_DIR="' + meson.source_root() + '"'],
     )
-    # Slow suites under the sanitizer build (ASAN+UBSAN with
-    # MALLOC_PERTURB_): test_tree_insert_delete needs ~240s and
-    # test_quantizer_families ~533s on the x86 dev box (they pass well
-    # under 180s in release). Per-test overrides so the full sanitizer
-    # suite passes in one pass; everything else keeps the 180s bound
-    # that also covers slow ARM hardware.
+    # Slow suite under the sanitizer build (ASAN+UBSAN with
+    # MALLOC_PERTURB_): test_quantizer_families needs ~533s on the x86
+    # dev box (it passes well under 180s in release). Per-test override
+    # so the full sanitizer suite passes in one pass; everything else
+    # keeps the 180s bound that also covers slow ARM hardware.
     slow_timeout = {
-        'test_tree_insert_delete': 600,
         'test_quantizer_families': 900,
     }
     test(name, exe, timeout: slow_timeout.get(name, 180),
          env: ['SEXTANT_TEST_DATA=' + meson.current_source_dir() / 'data',
                'SEXTANT_DATASETS=' + meson.current_source_dir() / '../datasets'])
+endforeach
+
+# Access layer (src/io): one suite per component, names mirror the files.
+# O_DIRECT tests write temp files under this build directory (real FS); they
+# skip with a message when no candidate directory accepts O_DIRECT (tmpfs).
+io_test_sources = [
+    'io/test_io_aligned_alloc.cpp',
+    'io/test_io_buffer_pool.cpp',
+    'io/test_io_scheduler.cpp',
+    'io/test_io_unit_detect.cpp',
+    'io/test_io_direct_file.cpp',
+    'io/test_io_engine_sync.cpp',
+    'io/test_io_write_seq.cpp',
+    'io/test_io_io_stats.cpp',
+    'io/test_io_zfs_iostats.cpp',
+]
+foreach src : io_test_sources
+    name = src.split('/')[-1].split('.')[0]
+    exe = executable(name,
+        src,
+        dependencies: [sextant_io_dep, gtest_dep, gtest_main_dep],
+        include_directories: [test_inc, sources_inc],
+    )
+    test(name, exe, timeout: 180, env: ['SEXTANT_TEST_TMPDIR=' + meson.current_build_dir()])
 endforeach
 
 # test_capi links the C ABI shim library (sextant_c) on top of the engine.

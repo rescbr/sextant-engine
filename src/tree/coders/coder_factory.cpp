@@ -113,4 +113,17 @@ std::unique_ptr<LeafCoder> make_leaf_coder(const std::string& quantizer_type,
                              quantizer_type + "'");
 }
 
+// --- LeafCoder defaults (gate-0b instrumentation hooks) ---
+
+void LeafCoder::encode_with_leaf(const uint8_t*, const float*,
+                                 uint8_t*) const {
+    throw std::runtime_error("encode_with_leaf not implemented for " +
+                             family_name());
+}
+
+float LeafCoder::roundtrip_margin(const uint8_t*, const uint8_t*,
+                                  const uint8_t*, const float*) const {
+    return 0.f;  // no scalar boundaries defined for this family
+}
+
 }  // namespace sextant::tree

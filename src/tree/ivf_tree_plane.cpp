@@ -6,7 +6,7 @@
 #include "util/fp16.hpp"
 #include "simd_kernels.hpp"
 #include "tree/filter_column_write.hpp"  // filter column write path
-#include "tree/filter_column_read.hpp"   // filter column read path (mutable ops)
+
 #include "tree/filter_scan.hpp"         // filter predicate evaluation
 #include "tree/coders/coder_factory.hpp"
 #include "tree/coders/global_pq_coder.hpp"
@@ -35,7 +35,7 @@
 #include <future>
 #include <mutex>
 #include <numeric>
-#include <sys/mman.h>
+
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -43,6 +43,10 @@
 
 
 namespace sextant::tree {
+
+namespace {
+inline const uint8_t* u8(const std::byte* p) { return reinterpret_cast<const uint8_t*>(p); }
+}  // namespace
 
 // ===========================================================================
 // Routing diagnostics — loss-decomposition harness support.
@@ -57,9 +61,17 @@ namespace sextant::tree {
 // ===========================================================================
 // Plane stage-1 routing (see declaration for the contract).
 // ===========================================================================
+
+// ===========================================================================
+// Routing diagnostics — loss-decomposition harness support.
+// ===========================================================================
+
+// ===========================================================================
+// Plane stage-1 routing (see declaration for the contract).
+// ===========================================================================
 void IVFTreeIndex::plane_route_(const float* query,
-                                const SearchConfig& config,
-                                std::vector<LeafCandidate>& candidates)
+                                 const SearchConfig& config,
+                                 std::vector<LeafCandidate>& candidates)
     const {
     std::vector<std::vector<LeafCandidate>> out(1);
     plane_route_batch_(query, 1, config, out);
@@ -68,11 +80,10 @@ void IVFTreeIndex::plane_route_(const float* query,
 
 // ===========================================================================
 // Batched plane stage-1 (the deployment shape): ONE leaf-major sweep over
-// the plane per batch — each plane block is read from the page cache /
-// NAND exactly once and scored against EVERY query in the batch while
-// hot. Single-query search() pays the full plane read per query and is
-// DRAM-bound (~50 GB/s ceiling measured); the batch amortizes the read
-// across `nq` queries and turns stage-1 compute-bound.
+// the plane per batch — each leaf's blocks are read from NAND exactly once
+// (direct I/O: page-ordered runs of up to kPlaneReadBytes, every sweep
+// worker its own stream) and scored against EVERY query in the batch
+// while hot. Single-query search() pays the full plane read per query.
 // ===========================================================================
 void IVFTreeIndex::plane_route_batch_(
         const float* queries, uint32_t nq, const SearchConfig& config,
@@ -82,7 +93,7 @@ void IVFTreeIndex::plane_route_batch_(
     const uint32_t n_leaves = static_cast<uint32_t>(leaf_table_.size());
     const PlaneEncoding enc = plane_->meta().encoding;
     const bool is_b1g = enc == PlaneEncoding::B1G;
-    const bool fastscan8 = enc == PlaneEncoding::U4LM;
+    (void)is_b1g; (void)enc;
     const bool pv8 = enc == PlaneEncoding::U4LM_PV;
 
     // Worker count for every parallelizable phase below (LUT build,
@@ -94,44 +105,32 @@ void IVFTreeIndex::plane_route_batch_(
                            : std::thread::hardware_concurrency())
         : 1u;
     std::vector<uint8_t> lut8;
-    std::vector<float> lut;
     std::vector<float> shifts(nq, 0.0f);  // pv: scale*offset per query
     // ALL nibble encodings ride the shared FastScan u8 kernel; b1g
     // segments are rank/4 (sign nibbles), u4lm/u4lm_pv rank. pv needs
     // the affine shift (scale*offset) to undo the per-segment min
     // subtraction before the per-member alpha multiply.
     const uint32_t SEG = is_b1g ? R / 4 : R;
-    if (fastscan8 || is_b1g || pv8)
-        lut8.resize(static_cast<size_t>(nq) * SEG * 16);
-    if (!fastscan8 && !is_b1g && !pv8)
-        lut.resize(static_cast<size_t>(nq) * R * 16);
+    lut8.resize(static_cast<size_t>(nq) * SEG * 16);
     {
-        // Per-query projections + LUTs, query-parallel (each worker owns
-        // its quantizer scratch — the so_*/seg_min outputs are per-query
-        // intermediates, only shifts[] survives the phase).
+        // Per-query projections + LUTs, query-parallel.
         auto lut_worker = [&](uint32_t q0, uint32_t q1) {
             std::vector<float> pr(R);
             std::vector<float> seg_min(R);
             std::vector<float> so_scale(1), so_offset(1);
             for (uint32_t qi = q0; qi < q1; ++qi) {
                 plane_->project_query(queries + static_cast<size_t>(qi) *
-                                                manifest_.dim, pr.data());
+                                                 manifest_.dim, pr.data());
                 if (is_b1g)
                     plane_->build_b1_lut8(
                         pr.data(), &lut8[static_cast<size_t>(qi) * SEG * 16],
                         so_scale.data(), so_offset.data(), seg_min.data());
-                else if (fastscan8)
+                else {
                     plane_->build_lut8(
                         pr.data(), &lut8[static_cast<size_t>(qi) * R * 16],
                         so_scale.data(), so_offset.data(), seg_min.data());
-                else if (pv8) {
-                    plane_->build_lut8(
-                        pr.data(), &lut8[static_cast<size_t>(qi) * R * 16],
-                        so_scale.data(), so_offset.data(), seg_min.data());
-                    shifts[qi] = so_scale[0] * so_offset[0];
-                } else
-                    plane_->build_lut(
-                        pr.data(), &lut[static_cast<size_t>(qi) * R * 16]);
+                    if (pv8) shifts[qi] = so_scale[0] * so_offset[0];
+                }
             }
         };
         std::vector<std::future<void>> futs;
@@ -156,8 +155,6 @@ void IVFTreeIndex::plane_route_batch_(
     std::vector<float> survive;  // [qi][l] 1.0 / 0.0 (f32 for simplicity)
     if (config.plane_pre_prune > 0.0f && pca_dims_ > 0 &&
         manifest_.depth == 2 &&
-        // Exhaustive (capi opts->exhaustive → n_probe = UINT32_MAX) means
-        // probe-ALL: the survivor pre-prune must not drop leaves either.
         config.n_probe != UINT32_MAX &&
         pca_leaf_centroids_.size() ==
             static_cast<size_t>(n_leaves) * pca_dims_) {
@@ -166,7 +163,6 @@ void IVFTreeIndex::plane_route_batch_(
         uint64_t total = 0;
         for (const auto& e : leaf_table_)
             if (e.page != kInvalidPage) total += e.pages;
-        // Query-parallel: each worker fills its query rows of survive.
         auto mask_worker = [&](uint32_t q0, uint32_t q1) {
             std::vector<float> qp(pca_dims_);
             for (uint32_t qi = q0; qi < q1; ++qi) {
@@ -177,7 +173,7 @@ void IVFTreeIndex::plane_route_batch_(
                     for (uint32_t d = 0; d < manifest_.dim; ++d)
                         acc += row[d] *
                                queries[static_cast<size_t>(qi) *
-                                           manifest_.dim + d];
+                                            manifest_.dim + d];
                     qp[k] = acc - pca_mean_proj_[k];
                 }
                 std::vector<std::pair<float, uint32_t>> cd(n_leaves);
@@ -224,128 +220,173 @@ void IVFTreeIndex::plane_route_batch_(
 
     // Leaf-major sweep: score EVERY query against each leaf's blocks
     // while they are cache-hot (the block read is the batch-shared part).
-    // scores layout [l * nq + qi] — LEAF-major: each thread's writes for
-    // a leaf are one contiguous run (query-major puts adjacent leaves in
-    // the same cache line across threads = false-sharing ping-pong,
-    // measured 6x slower). u8 accumulators stay raw (ranking-monotone
-    // per query).
-    // FLOAT scores: b1g/u4lm_pv scores are signed (sums of +/-w); a
-    // uint32 cast wraps negatives to ~4e9 and they win every sort (the
-    // u8 raw accumulators are positive-monotone, cast is lossless for
-    // ranking).
+    // scores layout [l * nq + qi] — LEAF-major (query-major puts adjacent
+    // leaves in the same cache line across threads = false-sharing
+    // ping-pong, measured 6x slower). FLOAT scores: b1g/u4lm_pv scores are
+    // signed (sums of +/-w); the u8 accumulators are ranking-monotone.
     std::vector<float> scores(static_cast<size_t>(n_leaves) * nq, 0);
-    // Threading: batch mode parallelizes the sweep over leaf chunks with
-    // the engine's std::async worker pattern (the engine does NOT build
-    // with OpenMP — pragmas are silent no-ops on x86, measured: the
-    // batched sweep ran single-threaded until this was noticed).
-    auto sweep_worker = [&](uint64_t l0, uint64_t l1) {
-        // Per-query scan with survivor skip: a masked query costs one
-        // compare + -inf store, never a block sweep. (A query-tiled
-        // variant was tried; scanning all tile members when any survive
-        // multiplies sweep work ~kQTile at prune budgets.)
-        const bool pc = plane_cache_ != nullptr;
-        const bool pv2 = plane_->v2_layout();
-        const PageId plane_pg0 = superblock_.plane_page();
-        // Plane cache active: pin each leaf's row blocks ONCE (fill on
-        // miss preads them; fallback = the mmap'd blob pointer), scan all
-        // surviving queries against the pinned rows, unpin. Under skewed
-        // traffic the hot leaves' routing rows stay resident at ~16 B/vec
-        // — 10x denser coverage per byte than leaf extents.
-        // v2: this leaf's plane rows are a suffix of its own extent;
-        // the offset comes from the open-time cache (the header page is
-        // never faulted by the sweep). No plane cache tier in v2: the
-        // leaf cache already covers these pages.
-        const uint8_t* pinned = nullptr;
-        LeafExtentCache::Handle ph;
-        for (uint64_t l = l0; l < l1; ++l) {
-            if (leaf_table_[static_cast<uint32_t>(l)].page == kInvalidPage)
-                continue;
-            float* row = &scores[static_cast<size_t>(l) * nq];
-            const uint32_t leaf = static_cast<uint32_t>(l);
-            const uint8_t* v2_blk = nullptr;
-            const uint16_t* v2_alpha = nullptr;
-            if (pv2) {
-                v2_blk = mmap_base_ +
-                    static_cast<uint64_t>(leaf_table_[leaf].page) *
-                        kPageSize +
-                    leaf_plane_offset_[leaf];
-                if (pv8)
-                    v2_alpha = reinterpret_cast<const uint16_t*>(
-                        v2_blk +
-                        static_cast<uint64_t>(
-                            plane_->leaf_block_count(leaf)) *
-                            plane_->debug_block_bytes());
-            }
-            if (pc) {
-                // Pin only when at least one query survives this leaf —
-                // a pin on an all-masked leaf would fill data nobody reads.
-                bool any = false;
-                if (survive.empty()) {
-                    any = true;
+    // Reads: every leaf's plane rows are one byte range in the file
+    //   v1 (blob):  plane extent + blocks_offset_in_blob + leaf block
+    //               offset; u4lm_pv alphas in a separate leaf-aligned
+    //               region of the blob.
+    //   v2 (leaf):  suffix of the leaf's own extent at plane_offset
+    //               (alphas follow the blocks).
+    // Consecutive leaves are page-adjacent (build writes extents in leaf
+    // order), so the sweep packs up to kPlaneReadBytes of them into ONE
+    // read group per request — never a sub-unit device read.
+    constexpr uint64_t kPlaneReadBytes = 4ull << 20;
+    constexpr uint32_t kPlaneReadRanges = 64;
+    const bool pv2 = plane_->v2_layout();
+    const bool has_alpha = plane_->meta().has_alpha();
+    const uint32_t bb = plane_->debug_block_bytes();
+    const uint64_t plane_base =
+        static_cast<uint64_t>(superblock_.plane_page()) * kPageSize;
+    // v1 alpha region is leaf-aligned by member count: cumulative counts.
+    std::vector<uint64_t> cum_members(n_leaves + 1, 0);
+    if (has_alpha && !pv2)
+        for (uint32_t l = 0; l < n_leaves; ++l)
+            cum_members[l + 1] = cum_members[l] + leaf_counts_[l];
+    const uint64_t alpha_blob_off = plane_->alpha_offset_in_blob();
+
+    struct PRange { uint64_t off; uint32_t len; };
+    struct PLeaf { uint32_t leaf; PRange blk; PRange alpha; };
+    // Exact byte ranges of leaf `l`'s rows (false: no rows).
+    auto leaf_ranges = [&](uint32_t l, PLeaf& pl) -> bool {
+        if (l >= n_leaves || leaf_table_[l].page == kInvalidPage ||
+            leaf_counts_[l] == 0)
+            return false;
+        const uint32_t nb = plane_->leaf_block_count(l);
+        uint64_t base, boff;
+        if (pv2) {
+            base = static_cast<uint64_t>(leaf_table_[l].page) * kPageSize;
+            boff = leaf_plane_offset_[l];
+        } else {
+            base = plane_base;
+            boff = plane_->blocks_offset_in_blob() + plane_->leaf_block_offset(l);
+        }
+        pl.leaf = l;
+        pl.blk = {base + boff, static_cast<uint32_t>(nb) * bb};
+        pl.alpha = {0, 0};
+        if (has_alpha) {
+            if (pv2) pl.alpha = {base + boff + pl.blk.len, 2 * leaf_counts_[l]};
+            else pl.alpha = {plane_base + alpha_blob_off + 2 * cum_members[l],
+                             2 * leaf_counts_[l]};
+        }
+        return true;
+    };
+    // Read one group of leaves (packed ranges) and score them.
+    auto read_and_score = [&](const std::deque<PLeaf>& group) {
+        // Page-rounded windows of every range, packed into one block.
+        // Consecutive leaves' rows can share a page (block offsets are
+        // not page aligned), so windows are merged when they overlap or
+        // touch — the engine rejects overlapping requests, and one read
+        // of the shared page serves both.
+        struct Win { uint64_t pg; uint32_t pgs; uint64_t at; };
+        std::vector<Win> wins;
+        // per range: window index + byte inset of the range inside it
+        std::vector<std::array<uint64_t, 2>> geo(group.size() * 2);
+        uint64_t pages_total = 0;
+        for (size_t i = 0; i < group.size(); ++i) {
+            const PRange* rs[2] = {&group[i].blk, &group[i].alpha};
+            for (int r = 0; r < 2; ++r) {
+                const PRange& pr = *rs[r];
+                uint64_t& wi = geo[i * 2 + r][0];
+                uint64_t& inset = geo[i * 2 + r][1];
+                if (pr.len == 0) { wi = UINT64_MAX; inset = 0; continue; }
+                const uint64_t pg0 = pr.off / kPageSize;
+                const uint64_t pg1 = (pr.off + pr.len + kPageSize - 1) / kPageSize;
+                if (!wins.empty() && pg0 <= wins.back().pg + wins.back().pgs) {
+                    Win& w = wins.back();
+                    const uint64_t new_end = std::max(w.pg + w.pgs, pg1);
+                    pages_total += new_end - (w.pg + w.pgs);  // the block grows too
+                    w.pgs = static_cast<uint32_t>(new_end - w.pg);
+                    wi = wins.size() - 1;
+                    inset = pr.off - w.pg * kPageSize;
                 } else {
-                    for (uint32_t qi = 0; qi < nq; ++qi) {
-                        if (survive[static_cast<size_t>(qi) * n_leaves +
-                                    l] != 0.0f) {
-                            any = true;
-                            break;
-                        }
-                    }
-                }
-                if (any) {
-                    const uint64_t off = plane_->leaf_block_offset(leaf);
-                    const uint32_t nb = plane_->leaf_block_count(leaf);
-                    const uint64_t bytes =
-                        uint64_t(nb) * plane_->debug_block_bytes();
-                    const uint64_t fbyte = uint64_t(plane_pg0) * kPageSize +
-                        plane_->blocks_offset_in_blob() + off;
-                    const uint32_t pgoff = fbyte % kPageSize;
-                    const PageId pg = fbyte / kPageSize;
-                    const uint32_t pages = static_cast<uint32_t>(
-                        (pgoff + bytes + kPageSize - 1) / kPageSize);
-                    // pin() returns a PAGE-ALIGNED pointer; the rows start
-                    // pgoff bytes into the first page (leaf extents are
-                    // page-aligned, plane rows are not).
-                    pinned = plane_cache_->pin(
-                                 pg, pages, ph,
-                                 mmap_base_ + fbyte)  // fallback: mmap rows
-                             + pgoff;
+                    wins.push_back({pg0, static_cast<uint32_t>(pg1 - pg0), pages_total});
+                    pages_total += pg1 - pg0;
+                    wi = wins.size() - 1;
+                    inset = pr.off - pg0 * kPageSize;
                 }
             }
+        }
+        io::Buf block = io_->pool().allocate(static_cast<uint32_t>(pages_total * kPageSize));
+        std::deque<io::Buf> slices;
+        std::vector<io::ReadReq> reqs;
+        for (const Win& w : wins) {
+            slices.push_back(block.slice(static_cast<uint32_t>(w.at * kPageSize),
+                                         w.pgs * kPageSize));
+            reqs.push_back(io::ReadReq{w.pg * kPageSize, w.pgs * kPageSize, &slices.back()});
+        }
+        read_group_(reqs);
+        for (size_t i = 0; i < group.size(); ++i) {
+            const PLeaf& pl = group[i];
+            const auto& gb = geo[i * 2];
+            const auto& ga = geo[i * 2 + 1];
+            const uint8_t* blk = u8(block.data()) + wins[static_cast<size_t>(gb[0])].at * kPageSize + gb[1];
+            const uint16_t* alpha = (has_alpha && ga[0] != UINT64_MAX)
+                ? reinterpret_cast<const uint16_t*>(u8(block.data()) + wins[static_cast<size_t>(ga[0])].at * kPageSize + ga[1])
+                : nullptr;
+            float* row = &scores[static_cast<size_t>(pl.leaf) * nq];
             for (uint32_t qi = 0; qi < nq; ++qi) {
                 if (!survive.empty() &&
-                    survive[static_cast<size_t>(qi) * n_leaves + l] ==
+                    survive[static_cast<size_t>(qi) * n_leaves + pl.leaf] ==
                         0.0f) {
                     row[qi] = -std::numeric_limits<float>::infinity();
                     continue;
                 }
-                row[qi] =
-                    (is_b1g || fastscan8 || pv8)
-                        ? (pv2
-                               ? plane_->scan_leaf_max_u8_at(
-                                    leaf, v2_blk,
-                                    &lut8[static_cast<size_t>(qi) * SEG *
-                                           16],
-                                    pv8 ? shifts[qi] : 0.0f, v2_alpha)
-                               : pinned
-                                    ? plane_->scan_leaf_max_u8_at(
-                                          leaf, pinned,
-                                          &lut8[static_cast<size_t>(qi) *
-                                                 SEG * 16],
-                                          pv8 ? shifts[qi] : 0.0f)
-                                    : plane_->scan_leaf_max_u8(
-                                          leaf,
-                                          &lut8[static_cast<size_t>(qi) *
-                                                 SEG * 16],
-                                          pv8 ? shifts[qi] : 0.0f))
-                        : plane_->scan_leaf_max(
-                              leaf,
-                              &lut[static_cast<size_t>(qi) * R * 16],
-                              nullptr, nullptr);
+                row[qi] = plane_->scan_leaf_max_u8_at(
+                    pl.leaf, blk,
+                    &lut8[static_cast<size_t>(qi) * SEG * 16],
+                    pv8 ? shifts[qi] : 0.0f, alpha);
             }
-            if (pinned) plane_cache_->unpin(ph);
         }
+        for (auto& s : slices) s.unpin();
+        block.unpin();
+        io_->pool().quiesce();
     };
     {
+        auto sweep_worker = [&](uint64_t l0, uint64_t l1) {
+            std::deque<PLeaf> group;
+            uint64_t group_bytes = 0;
+            auto flush = [&]() {
+                if (!group.empty()) read_and_score(group);
+                group.clear();
+                group_bytes = 0;
+            };
+            PLeaf pl;
+            for (uint64_t l = l0; l < l1; ++l) {
+                if (!leaf_ranges(static_cast<uint32_t>(l), pl)) continue;
+                // Skip leaves no query survives without reading them —
+                // but they still get the -inf every masked leaf receives,
+                // or they would rank above masked leaves on a tie at 0.
+                if (!survive.empty()) {
+                    bool any = false;
+                    for (uint32_t qi = 0; qi < nq; ++qi) {
+                        if (survive[static_cast<size_t>(qi) * n_leaves + l] != 0.0f) {
+                            any = true;
+                            break;
+                        }
+                    }
+                    if (!any) {
+                        float* row = &scores[static_cast<size_t>(l) * nq];
+                        for (uint32_t qi = 0; qi < nq; ++qi)
+                            row[qi] = -std::numeric_limits<float>::infinity();
+                        continue;
+                    }
+                }
+                const uint64_t bytes =
+                    ((pl.blk.off % kPageSize) + pl.blk.len + kPageSize - 1) / kPageSize +
+                    ((pl.alpha.off % kPageSize) + pl.alpha.len + kPageSize - 1) / kPageSize;
+                if (!group.empty() &&
+                    (group_bytes + bytes > kPlaneReadBytes / kPageSize ||
+                     group.size() >= kPlaneReadRanges))
+                    flush();
+                group.push_back(pl);
+                group_bytes += bytes;
+            }
+            flush();
+        };
         const uint64_t per = (n_leaves + T - 1) / T;
         std::vector<std::future<void>> futs;
         for (uint32_t t = 0; t < T; ++t) {
@@ -381,20 +422,13 @@ void IVFTreeIndex::plane_route_batch_(
                               return sc[static_cast<size_t>(a) * nq] >
                                      sc[static_cast<size_t>(b) * nq];
                           });
-                // Per-query budget (caller-chosen, e.g. SLA tiers) falls
-                // back to the shared config, then the manifest.
-                // (Engine-ADAPTIVE per-query budgets are a measured
-                // negative — scan-feedback closed 2026-09-07.)
                 float f = per_query_fraction
                               ? (*per_query_fraction)[qi]
                               : 0.0f;
                 if (f <= 0.0f) f = config.probe_fraction;
                 if (f <= 0.0f) f = manifest_.probe_fraction;
                 if (f <= 0.0f) f = 0.5f;
-                // Exhaustive (n_probe = UINT32_MAX) = probe all leaves:
-                // the fraction budget must not cap the candidate set, or
-                // exact-rerank ground-truth parity fails (rows beyond the
-                // plane's top-fraction are unreachable).
+                // Exhaustive (n_probe = UINT32_MAX) = probe all leaves.
                 if (config.n_probe == UINT32_MAX) f = 1.0f;
                 auto& candidates = out[static_cast<size_t>(qi)];
                 candidates.reserve(n_leaves);
@@ -430,187 +464,8 @@ void IVFTreeIndex::plane_route_batch_(
     }
 }
 
-void IVFTreeIndex::attach_plane(const float* base, uint32_t n, uint32_t dim,
-                                PlaneEncoding enc, uint16_t rank,
-                                uint32_t train_rows) {
-    if (plane_) {
-        throw Error(ErrorCode::InvalidParam,
-            "attach_plane: index already carries a routing plane");
-    }
-    if (dim != manifest_.dim) {
-        throw Error(ErrorCode::InvalidParam,
-            "attach_plane: base dim does not match index dim");
-    }
-    // Fail-loud precondition (F3/F4 class): the bitmap must cover the
-    // whole file before we allocate anything. Trees built before the
-    // bitmap upper-bound fix have bitmaps that cover only a prefix —
-    // the allocator would hand out LIVE tree pages for the plane extent
-    // (measured: 185K pages of leaves overwritten on cohere-10m). Run
-    // `sextant fsck --repair` on such trees first.
-    if (static_cast<uint64_t>(superblock_.alloc_bitmap_pages()) *
-            static_cast<uint64_t>(kPageSize) * 8 <
-        superblock_.n_pages()) {
-        throw Error(ErrorCode::CorruptIndex,
-            "attach_plane: allocation bitmap covers only a prefix of the "
-            "file (under-provisioned at build time) — run "
-            "`sextant fsck --repair` on this index first");
-    }
-
-    const auto t0 = std::chrono::steady_clock::now();
-    PlaneWriter::Config pcfg;
-    pcfg.encoding = enc;
-    pcfg.rank = rank;
-    pcfg.train_rows = train_rows;
-    PlaneWriter writer;
-    writer.train(base, n, dim, pcfg);
-    writer.prepare(static_cast<uint32_t>(leaf_table_.size()));
-    spdlog::info("[sextant] plane: basis+codebooks trained in {:.1}s",
-                 std::chrono::duration<double>(
-                     std::chrono::steady_clock::now() - t0).count());
-
-    // Members per leaf + row -> (leaf, slot) destinations. Leaf-ordered
-    // reads of the row_ids are random-access: warm the file sequentially
-    // with a background WILLNEED sweep while building the dest map.
-    {
-        const int pfd = fd_;
-        struct stat pst;
-        if (::fstat(pfd, &pst) == 0) {
-            const auto psize = static_cast<uint64_t>(pst.st_size);
-            std::thread([pfd, psize] {
-                const uint64_t kChunk = 256u << 20;
-                for (uint64_t off = 0; off < psize; off += kChunk) {
-                    ::posix_fadvise(pfd, static_cast<off_t>(off),
-                                    static_cast<off_t>(kChunk),
-                                    POSIX_FADV_WILLNEED);
-                    std::this_thread::sleep_for(
-                        std::chrono::milliseconds(50));
-                }
-            }).detach();
-        }
-    }
-    std::vector<uint32_t> leaf_counts(leaf_table_.size(), 0);
-    std::unordered_map<int64_t, std::vector<std::pair<uint32_t, uint32_t>>>
-        dest;  // row -> [(leaf, slot)]
-    dest.reserve(static_cast<size_t>(n) / 3 * 4 + 1);
-    for (uint32_t l = 0; l < leaf_table_.size(); ++l) {
-        const auto mem = debug_leaf_row_ids(l);
-        leaf_counts[l] = static_cast<uint32_t>(mem.size());
-        for (uint32_t slot = 0; slot < mem.size(); ++slot)
-            dest[static_cast<int64_t>(mem[slot])].emplace_back(l, slot);
-    }
-
-    // Chunked two-phase parallel encode (scales to 1B; serial was
-    // ~60 s at 10M = ~100 min at 1B). Per chunk: (1) rows projected in
-    // parallel into a BOUNDED buffer (base reads stay sequential);
-    // (2) entries grouped by leaf and encoded LEAF-SHARDED — no two
-    // threads touch one leaf, so the u4 nibble read-modify-writes
-    // cannot race.
-    const uint32_t T = std::max(
-        1u, std::min<uint32_t>(std::thread::hardware_concurrency(), 64u));
-    constexpr uint32_t kChunk = 1u << 21;  // 2M rows -> 1 GB proj buffer
-    std::vector<float> proj_buf(static_cast<size_t>(kChunk) * rank);
-    struct Ent { uint32_t leaf, slot, row_in_chunk; };
-    for (uint32_t c0 = 0; c0 < n; c0 += kChunk) {
-        const uint32_t cn = std::min(kChunk, n - c0);
-        // Phase 1: parallel projection + entry collection.
-        std::vector<std::vector<Ent>> ents(T);
-        {
-            std::vector<std::future<void>> futs;
-            const uint32_t per = (cn + T - 1) / T;
-            for (uint32_t t = 0; t < T; ++t) {
-                const uint32_t b0 = c0 + t * per;
-                const uint32_t b1 = std::min(c0 + cn, b0 + per);
-                if (b0 >= b1) break;
-                if (t == T - 1 || b1 == c0 + cn) {
-                    for (uint32_t r = b0; r < b1; ++r) {
-                        auto it = dest.find(static_cast<int64_t>(r));
-                        if (it == dest.end() || it->second.empty())
-                            continue;
-                        writer.project(
-                            &base[static_cast<size_t>(r) * dim],
-                            &proj_buf[static_cast<size_t>(r - c0) *
-                                      rank]);
-                        for (const auto& ls : it->second)
-                            ents[t].push_back({ls.first, ls.second,
-                                               r - c0});
-                    }
-                    break;
-                }
-                futs.push_back(std::async(std::launch::async, [&, b0, b1, t] {
-                    for (uint32_t r = b0; r < b1; ++r) {
-                        auto it = dest.find(static_cast<int64_t>(r));
-                        if (it == dest.end() || it->second.empty())
-                            continue;
-                        writer.project(
-                            &base[static_cast<size_t>(r) * dim],
-                            &proj_buf[static_cast<size_t>(r - c0) *
-                                      rank]);
-                        for (const auto& ls : it->second)
-                            ents[t].push_back({ls.first, ls.second,
-                                               r - c0});
-                    }
-                }));
-            }
-            for (auto& f : futs) f.get();
-        }
-        // Phase 2: counting-sort by leaf, then leaf-sharded encode.
-        std::vector<Ent> flat;
-        {
-            size_t tot = 0;
-            for (auto& v : ents) tot += v.size();
-            flat.reserve(tot);
-            for (auto& v : ents)
-                flat.insert(flat.end(), v.begin(), v.end());
-        }
-        std::vector<uint32_t> leaf_off(leaf_table_.size() + 1, 0);
-        for (const auto& e : flat) ++leaf_off[e.leaf + 1];
-        for (size_t i = 1; i < leaf_off.size(); ++i)
-            leaf_off[i] += leaf_off[i - 1];
-        std::vector<Ent> sorted(flat.size());
-        {
-            std::vector<uint32_t> cur(leaf_off.begin(),
-                                      leaf_off.end() - 1);
-            for (const auto& e : flat)
-                sorted[cur[e.leaf]++] = e;
-        }
-        {
-            const uint32_t n_leaf_total =
-                static_cast<uint32_t>(leaf_table_.size());
-            const uint32_t lper = (n_leaf_total + T - 1) / T;
-            std::vector<std::future<void>> futs;
-            for (uint32_t t = 0; t < T; ++t) {
-                const uint32_t l0 = t * lper;
-                const uint32_t l1 = std::min(n_leaf_total, l0 + lper);
-                if (l0 >= l1) break;
-                auto shard = [&, l0, l1] {
-                    for (uint32_t l = l0; l < l1; ++l)
-                        for (uint32_t i = leaf_off[l]; i < leaf_off[l + 1];
-                             ++i) {
-                            const Ent& e = sorted[i];
-                            writer.encode_from_proj(
-                                e.leaf, e.slot,
-                                &proj_buf[static_cast<size_t>(e.row_in_chunk) *
-                                          rank]);
-                        }
-                };
-                if (t == T - 1 || l1 == n_leaf_total) {
-                    shard();
-                    break;
-                }
-                futs.push_back(std::async(std::launch::async, shard));
-            }
-            for (auto& f : futs) f.get();
-        }
-    }
-    spdlog::info("[sextant] plane: encoded {} rows in {:.1}s", n,
-                 std::chrono::duration<double>(
-                     std::chrono::steady_clock::now() - t0).count());
-
-    attach_plane_from(writer, leaf_counts);
-}
-
 void IVFTreeIndex::attach_plane_from(PlaneWriter& writer,
-                                     const std::vector<uint32_t>& leaf_counts) {
+                                      const std::vector<uint32_t>& leaf_counts) {
     auto blob = writer.finalize(leaf_counts);
     const auto t0 = std::chrono::steady_clock::now();
 
@@ -652,9 +507,6 @@ void IVFTreeIndex::attach_plane_from(PlaneWriter& writer,
             const uint64_t old_nfree = superblock_.n_free_pages();
             superblock_.set_bitmap(new_bm_page, new_nbm);
             superblock_.set_n_pages(file_.num_pages());
-            // Reload the allocator over the new geometry, then push the
-            // old bitmap pages onto the free list (maintains the
-            // persisted chain + bitmap bits).
             PageAllocator alloc2;
             alloc2.load(file_, new_bm_page, new_nbm,
                         file_.num_pages(), old_flh, old_nfree);
@@ -687,21 +539,9 @@ void IVFTreeIndex::attach_plane_from(PlaneWriter& writer,
     superblock_.commit(file_);
     file_.sync();
 
-    // Reload in-memory state: re-mmap (the plane pages may extend the
-    // file) and parse + bind.
-    ::munmap(const_cast<uint8_t*>(mmap_base_), mmap_size_);
-    mmap_size_ = file_.num_pages() * kPageSize;
-    void* addr = ::mmap(nullptr, mmap_size_, PROT_READ, MAP_SHARED,
-                        file_.fd(), 0);
-    if (addr == MAP_FAILED) {
-        throw Error(ErrorCode::IoError,
-            "attach_plane: re-mmap failed: " +
-                std::string(std::strerror(errno)));
-    }
-    mmap_base_ = static_cast<const uint8_t*>(addr);
-    plane_ = PlaneIndex::parse(mmap_base_ + static_cast<uint64_t>(ppage) *
-                              kPageSize,
-                              static_cast<size_t>(npg) * kPageSize);
+    // Bind the plane from the blob just written (PlaneIndex copies its
+    // header; the file is never mapped).
+    plane_ = PlaneIndex::parse(blob.data(), blob.size());
     if (!plane_) {
         throw Error(ErrorCode::CorruptIndex,
             "attach_plane: written plane failed to parse");

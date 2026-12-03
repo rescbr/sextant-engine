@@ -3,15 +3,17 @@
 // PlaneIndex's per-leaf max scores against a brute-force f32 reference
 // computed from the SAME basis. (Mechanics only — no quality claims.)
 #include "../src/engine/memory_source.hpp"
-#include "../src/tree/ivf_tree_mutate.hpp"
+#include "../src/tree/ivf_tree_index.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <memory>
 #include <vector>
 
 using namespace sextant;
+using sextant::io::Buf;
 using tree::IVFTreeIndex;
 
 int main() {
@@ -42,10 +44,24 @@ int main() {
                      tree::PlaneEncoding::U4LM_PV}) {
         std::remove(path);
         MemorySource src2(base.data(), N, D);
-        (void)IVFTreeIndex::build_streaming_pca(src2, path, bc);
-        idx = IVFTreeIndex::open(path, 0, 1, 0, /*writable=*/true);
-        idx->attach_plane(base.data(), N, D, enc, 96, 4000);
+        // In-build plane (the post-hoc attach command is gone with the
+        // mutation path); rank 96 as the old attach used.
+        IVFTreeIndex::BuildConfig pbc = bc;
+        pbc.plane_attach = true;
+        pbc.plane_enc = enc;
+        pbc.plane_rank = 96;
+        pbc.plane_train_rows = 4000;
+        (void)IVFTreeIndex::build_streaming_pca(src2, path, pbc);
+        idx = IVFTreeIndex::open(path);
         const auto* pl = idx->plane();
+        // Diagnostics below scan through PlaneIndex's blob-path API: read
+        // the whole (small) extent through the access layer and parse a
+        // resident copy — the index itself never maps or holds the blocks.
+        io::Buf blob = idx->debug_plane_extent();
+        std::unique_ptr<tree::PlaneIndex> resident(
+            tree::PlaneIndex::parse(reinterpret_cast<const uint8_t*>(blob.data()),
+                                    blob.size()));
+        const tree::PlaneIndex* ref = resident.get();
         const uint32_t R = pl->meta().rank;
         // Brute-force reference: recompute member projections from the
         // plane's own basis via project_query on basis vectors is not
@@ -91,11 +107,11 @@ int main() {
         }
         for (uint32_t l = 0, li = 0; l < info.size(); ++l) {
             if (info[l].page == tree::kInvalidPage) continue;
-            sA[li] = pl->scan_leaf_max(l,
+            sA[li] = ref->scan_leaf_max(l,
                 enc == tree::PlaneEncoding::B1G ? nullptr : lut.data(),
                 enc == tree::PlaneEncoding::B1G ? w.data() : nullptr,
                 nullptr);
-            sB[li] = pl->scan_leaf_max_u8(l, lut8.data(), 0.0f);
+            sB[li] = ref->scan_leaf_max_u8(l, lut8.data(), 0.0f);
             ++li;
         }
         // Cross-path agreement: rank correlation between the f32 diag
@@ -202,7 +218,7 @@ int main() {
         // BIT check for b1g: member 0 of leaf 0 — stored bits vs sign.
         if (enc == tree::PlaneEncoding::B1G) {
             const auto mem0 = idx->debug_leaf_row_ids(0);
-            const uint8_t* bp = pl->debug_block_ptr(0);
+            const uint8_t* bp = ref->debug_block_ptr(0);
             uint32_t ndiff = 0;
             for (size_t m = 0; m < mem0.size() && m < 3; ++m) {
                 std::vector<float> pm(R);
@@ -213,7 +229,7 @@ int main() {
                     // FastScan nibble layout: group g = e/4, bit t = e%4.
                     const uint32_t g = e / 4, t = e % 4;
                     const uint8_t byte =
-                        bp[block * pl->debug_block_bytes() + g * 16 +
+                        bp[block * ref->debug_block_bytes() + g * 16 +
                            (lane % 16)];
                     const uint32_t nib = (lane >= 16)
                         ? static_cast<uint32_t>(byte >> 4)
@@ -236,7 +252,7 @@ int main() {
                 const uint32_t G = R / 4;
                 for (uint32_t g = 0; g < G; ++g) {
                     const uint8_t byte =
-                        bp[block * pl->debug_block_bytes() + g * 16 +
+                        bp[block * ref->debug_block_bytes() + g * 16 +
                            (lane % 16)];
                     const uint32_t nib = (lane >= 16)
                         ? static_cast<uint32_t>(byte >> 4)
@@ -277,9 +293,9 @@ int main() {
             double worst = 0;
             for (uint32_t l = 0, li = 0; l < info.size(); ++l) {
                 if (info[l].page == tree::kInvalidPage) continue;
-                pl->scan_leaf_max_u8_q(l, luts, 4, sh, out);
+                ref->scan_leaf_max_u8_q(l, luts, 4, sh, out);
                 for (int t = 0; t < 4; ++t) {
-                    const float single = pl->scan_leaf_max_u8(l,
+                    const float single = ref->scan_leaf_max_u8(l,
                         lut1.data(), 0.0f);
                     const double d =
                         std::fabs(static_cast<double>(out[t]) - single);

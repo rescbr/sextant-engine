@@ -15,6 +15,7 @@
 #include "sextant/logging.hpp"
 #include "sextant/engine_trace.hpp"
 #include "sextant/vector_source.hpp"
+#include "quant/scalar_lloydmax_quantizer.hpp"  // MarginalHistogram
 #include "sextant/filter_column_data.hpp"
 #include "sextant/phase_timer.hpp"
 
@@ -24,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <atomic>
 #include <random>
 #include <chrono>
@@ -232,6 +234,13 @@ struct TreeBuildContext {
     // --- Quantizer ---
     // Single per-family coder: owns the quantizer + all family logic.
     std::unique_ptr<LeafCoder> coder;
+    // --- Gate-0b quantizer anchoring (cfg.anchor_quantizers) ---
+    // Opened previous-generation tree; for local families its raw-space
+    // leaf centroids (n_leaves × dim, decoded means) for nearest-leaf match.
+    const IVFTreeIndex* anchor_prev = nullptr;
+    std::vector<float> anchor_centroids;   // prev n_leaves × dim
+    std::vector<float> anchor_mean;        // dim (count-weighted mean)
+    uint64_t anchor_matched = 0, anchor_leaves = 0;
     // Scalar + InnerProduct: leaves carry a per-vector fp16 IP bias
     // (||x||/||x_hat||) between codes and row_ids.
     bool has_ip_bias = false;
@@ -435,6 +444,11 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
     uint32_t train_n = std::min<uint64_t>(20'000, n);
     std::vector<float> sample;
     std::vector<float> plane_sample;  // v1-attach-equivalent stride sample
+    // Gate-0c: per-dim min/max of EVERY input row (needed before the
+    // histogram bin edges exist); collected in the same pass.
+    const bool want_hist = cfg.hist_sinks && !cfg.hist_sinks->empty();
+    std::vector<float> hist_lo(dim, std::numeric_limits<float>::infinity());
+    std::vector<float> hist_hi(dim, -std::numeric_limits<float>::infinity());
     {
         ctx.source.reset();
         Chunk chunk;
@@ -451,6 +465,12 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
         while (ctx.source.next(chunk)) {
             for (uint32_t i = 0; i < chunk.count; ++i) {
                 const float* v = chunk.vectors + size_t(i) * dim;
+                if (want_hist) {
+                    for (uint32_t d = 0; d < dim; ++d) {
+                        hist_lo[d] = std::min(hist_lo[d], v[d]);
+                        hist_hi[d] = std::max(hist_hi[d], v[d]);
+                    }
+                }
                 if (cfg.plane_attach && seen / plane_stride < train_n
                     && seen % plane_stride == 0)
                     std::memcpy(
@@ -473,13 +493,130 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
         ctx.source.reset();
     }
 
+    // Gate-0c: per-dimension histograms of the build input at every
+    // requested resolution (uniform bins over the exact [min, max] per dim),
+    // plus the same bins applied to the training sample so the histogram fit
+    // can be compared with the sample fit at identical binning.
+    if (want_hist) {
+        const auto t_hist = std::chrono::steady_clock::now();
+        auto& sinks = *cfg.hist_sinks;
+        for (auto& sink : sinks) {
+            if (sink.bins < 2 || !sink.edges || !sink.counts || !sink.sample)
+                throw Error(ErrorCode::InvalidParam,
+                            "build_streaming_pca: histogram sink needs >= 2 bins "
+                            "and output buffers");
+            sink.edges->resize(size_t(dim) * 2);
+            sink.counts->assign(size_t(dim) * sink.bins, 0);
+            sink.sample->assign(size_t(dim) * sink.bins, 0);
+        }
+        std::vector<double> lo(dim), inv_w(sinks.size() * dim);
+        for (size_t k = 0; k < sinks.size(); ++k)
+            for (uint32_t d = 0; d < dim; ++d) {
+                const double l = std::min(hist_lo[d], hist_hi[d]);
+                const double h = std::max(hist_lo[d], hist_hi[d]);
+                (*sinks[k].edges)[2 * d] = static_cast<float>(l);
+                (*sinks[k].edges)[2 * d + 1] = static_cast<float>(h);
+                lo[d] = l;
+                const double w = (h - l) / sinks[k].bins;
+                inv_w[k * dim + d] = w > 0 ? 1.0 / w : 0.0;
+            }
+        // Values outside [lo, hi] (fp rounding at the edges only) clamp into
+        // the first/last bin.
+        const auto bin_of = [&](size_t k, uint32_t d, float x) -> uint32_t {
+            const double b = (static_cast<double>(x) - lo[d]) * inv_w[k * dim + d];
+            return b <= 0.0 ? 0u
+                 : b >= static_cast<double>(sinks[k].bins - 1) ? sinks[k].bins - 1
+                                                              : static_cast<uint32_t>(b);
+        };
+        for (size_t k = 0; k < sinks.size(); ++k)
+            for (uint32_t i = 0; i < train_n; ++i)
+                for (uint32_t d = 0; d < dim; ++d)
+                    (*sinks[k].sample)[size_t(d) * sinks[k].bins +
+                        bin_of(k, d, sample[size_t(i) * dim + d])]++;
+        ctx.source.reset();
+        Chunk chunk;
+        while (ctx.source.next(chunk)) {
+            for (uint32_t i = 0; i < chunk.count; ++i) {
+                const float* v = chunk.vectors + size_t(i) * dim;
+                for (size_t k = 0; k < sinks.size(); ++k)
+                    for (uint32_t d = 0; d < dim; ++d)
+                        (*sinks[k].counts)[size_t(d) * sinks[k].bins +
+                            bin_of(k, d, v[d])]++;
+            }
+        }
+        ctx.source.reset();
+        for (uint32_t k = 0; k < sinks.size(); ++k)
+            spdlog::info("[sextant] build_streaming_pca: histogram of {} rows x {} dims "
+                         "in {} bins taken in {:.2f}s",
+                         n, dim, sinks[k].bins,
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                       t_hist).count());
+    }
+
     const bool coder_has_global = ctx.coder->has_global_state();
     // Pin global training to the build's thread budget (scalar families
     // parallelize per-dim here; other families ignore it).
     ctx.coder->set_train_threads(
         ctx.cfg.num_threads ? ctx.cfg.num_threads
                             : std::thread::hardware_concurrency());
-    ctx.coder->train(sample.data(), train_n);
+    if (ctx.cfg.fit_histogram) {
+        if (!ctx.coder->train_from_histogram(*ctx.cfg.fit_histogram))
+            throw Error(ErrorCode::InvalidParam,
+                        "--fit-from-histogram: " + ctx.coder->family_name() +
+                        " has no global fit expressible on marginals");
+        spdlog::info("[sextant] build_streaming_pca: {} fitted from histogram "
+                     "(bins={}), not from the sample",
+                     ctx.coder->family_name(), ctx.cfg.fit_histogram->bins);
+    } else {
+        ctx.coder->train(sample.data(), train_n);
+    }
+
+    // Gate-0b anchoring: carry the quantizer GRID over from the previous
+    // generation instead of using the one just fitted on this build's input.
+    if (ctx.cfg.anchor_quantizers) {
+        const auto& prev = *ctx.cfg.anchor_quantizers;
+        if (prev.quantizer_type() != ctx.cfg.params.quantizer_type ||
+            prev.dim() != ctx.dim || prev.m4() != ctx.m4 ||
+            prev.scan_pq_bits() != ctx.scan_bits)
+            throw Error(ErrorCode::InvalidParam,
+                        "--anchor-quantizers: previous tree family/geometry "
+                        "(" + prev.quantizer_type() + ") does not match this build (" +
+                        ctx.cfg.params.quantizer_type + ")");
+        ctx.anchor_prev = &prev;
+        if (ctx.coder->has_global_state()) {
+            if (!ctx.coder->anchor_global_quantizer(prev.coder()))
+                throw Error(ErrorCode::InvalidParam,
+                            "--anchor-quantizers: " + ctx.coder->family_name() +
+                            " does not support global-grid anchoring");
+            spdlog::info("[sextant] anchor: copied GLOBAL quantizer state from "
+                         "the previous generation (not trained on this input)");
+        } else {
+            // Local families: raw-space centroids of every previous leaf.
+            const uint32_t nl = prev.n_leaves();
+            ctx.anchor_centroids.assign(static_cast<size_t>(nl) * ctx.dim, 0.f);
+            ctx.anchor_mean.assign(ctx.dim, 0.f);
+            std::vector<float> v(ctx.dim);
+            double total = 0;
+            for (uint32_t l = 0; l < nl; ++l) {
+                const uint32_t cnt = prev.debug_leaf_info()[l].count;
+                float* c = &ctx.anchor_centroids[static_cast<size_t>(l) * ctx.dim];
+                for (uint32_t s = 0; s < cnt; ++s) {
+                    if (!prev.debug_decode_leaf_slot(l, s, v.data()))
+                        throw Error(ErrorCode::CorruptIndex, "anchor: decode failed");
+                    for (uint32_t d = 0; d < ctx.dim; ++d) c[d] += v[d];
+                }
+                if (cnt) {
+                    for (uint32_t d = 0; d < ctx.dim; ++d) {
+                        c[d] /= static_cast<float>(cnt);
+                        ctx.anchor_mean[d] += c[d] * static_cast<float>(cnt);
+                    }
+                    total += cnt;
+                }
+            }
+            for (uint32_t d = 0; d < ctx.dim; ++d)
+                ctx.anchor_mean[d] /= static_cast<float>(total);
+        }
+    }
     if (coder_has_global) {
         spdlog::info("[sextant] build_streaming_pca: trained {} in {:.2f}s",
                      ctx.coder->family_name(),
@@ -1493,6 +1630,32 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
         fin.codes = buf.codes.data();
         fin.ip_biases = ctx.has_ip_bias ? buf.ip_biases.data() : nullptr;
         fin.summary_size = summary_size;
+        // Gate-0b per-leaf anchoring (local families): nearest previous leaf
+        // in raw space, accepted when within anchor_max_rel_dist of the old
+        // centroid's distance from the previous corpus mean.
+        if (ctx.anchor_prev && !ctx.anchor_centroids.empty()) {
+            ++ctx.anchor_leaves;
+            const uint32_t nl = static_cast<uint32_t>(ctx.anchor_centroids.size() / dim);
+            float best = std::numeric_limits<float>::max();
+            uint32_t bl = 0;
+            for (uint32_t l = 0; l < nl; ++l) {
+                const float* c = &ctx.anchor_centroids[static_cast<size_t>(l) * dim];
+                float d2 = 0.f;
+                for (uint16_t d = 0; d < dim; ++d) { const float e = centroid_f32[d] - c[d]; d2 += e * e; }
+                if (d2 < best) { best = d2; bl = l; }
+            }
+            const float* c = &ctx.anchor_centroids[static_cast<size_t>(bl) * dim];
+            float r2 = 0.f;
+            for (uint16_t d = 0; d < dim; ++d) { const float e = c[d] - ctx.anchor_mean[d]; r2 += e * e; }
+            const float rel = cfg.anchor_max_rel_dist;
+            if (best <= rel * rel * r2) {
+                // Direct-read index: keep a private copy of the matched leaf alive
+                // for the flush (no mapping exists to point into).
+                std::vector<uint8_t> anchor_copy = ctx.anchor_prev->debug_leaf_copy(bl);
+                fin.anchor_leaf = anchor_copy.data();
+                ++ctx.anchor_matched;
+            }
+        }
         const uint64_t rowids_off = ctx.coder->flush_leaf(fin, obuf.data());
 
         // Byte-copy: scalar-family leaves can place row_ids at a 4-mod-8
@@ -2802,6 +2965,11 @@ BuildResult IVFTreeIndex::build_streaming_pca(VectorSource& source,
     result.bytes_read = sums.bytes_read;
     result.peak_rss_bytes = metrics::MetricsCollector::peak_rss_bytes();
     ctx.metrics.stop(m_total);
+    if (ctx.anchor_prev && ctx.anchor_leaves)
+        spdlog::info("[sextant] anchor: {}/{} new leaves matched a previous-generation "
+                     "leaf (rel-dist <= {:.2f}) and reused its quantizer",
+                     ctx.anchor_matched, ctx.anchor_leaves,
+                     ctx.cfg.anchor_max_rel_dist);
     result.phases = ctx.metrics.records();
     return result;
 }

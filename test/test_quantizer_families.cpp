@@ -1,4 +1,4 @@
-// test_quantizer_families.cpp — one build+search+recall+mutation pass per
+// test_quantizer_families.cpp — one build+search+recall pass per
 // quantizer family, on the committed mini10k fixture (datasets/).
 //
 // Motivation: three bugs found by hand that per-family coverage would have
@@ -14,17 +14,22 @@
 
 #include <gtest/gtest.h>
 
+#include "tree/ivf_tree_index.hpp"
+
 #include "fbin_source.hpp"
-#include "tree/ivf_tree_mutate.hpp"
+#include "quant/scalar_lloydmax_quantizer.hpp"
+#include "tree/coders/coder_factory.hpp"
 #include "sextant/config.hpp"
 #include "sextant/engine_trace.hpp"
 #include "sextant/types.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <random>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -159,12 +164,14 @@ void run_family(const FamilySpec& spec) {
         auto br = IVFTreeIndex::build_streaming_pca(s, tree, cfg);
         (void)br;
     }
-    auto idx = IVFTreeIndex::open(tree, 0, 1, 0, /*writable=*/true);
+    auto idx = IVFTreeIndex::open(tree, 0, 1, 0, /*writable=*/false);
     ASSERT_TRUE(idx);
     // Closure replication stores a bounded fraction of vectors in more
     // than one leaf (none on the synthetic clustered fixtures, ~9% here),
-    // so live_count() counts stored entries, not unique row_ids.
-    const uint64_t base_live = idx->live_count();
+    // so the stored slot count exceeds the unique row count a little.
+    uint64_t base_live = 0;
+    for (const auto& e : idx->debug_leaf_info()) base_live += e.count;
+    EXPECT_EQ(idx->n_vectors(), m.n);
     EXPECT_GE(base_live, m.n);
     EXPECT_LE(base_live, m.n + m.n / 8);
 
@@ -196,67 +203,6 @@ void run_family(const FamilySpec& spec) {
                 spec.quantizer, rr);
     EXPECT_GE(rr + 1e-9, raw - 0.02)
         << spec.quantizer << ": rerank degraded results";
-
-    // --- insert: live count + inserted vector searchable ---
-    const uint32_t n_ins = 50;
-    std::vector<IVFTreeIndex::InsertPoint> points;
-    std::vector<float> store(n_ins * m.dim);
-    for (uint32_t i = 0; i < n_ins; ++i) {
-        // Copies of query 0 with small perturbation: guaranteed near a
-        // searchable region and unique row_ids.
-        for (uint32_t d = 0; d < m.dim; ++d)
-            store[i * m.dim + d] =
-                m.query[d] + 1e-3f * static_cast<float>(i + 1) *
-                                 (d % 7 == 0 ? 1.f : 0.f);
-        points.push_back({&store[i * m.dim],
-                          static_cast<RowId>(m.n + i), {}, {}});
-    }
-    idx->insert_batch(points);
-    EXPECT_EQ(idx->live_count(), base_live + n_ins);
-    {
-        // The inserted vectors are near-copies of query 0; under PRQ-level
-        // quantization noise the exact self-match does not reliably win the
-        // cluster, so the family-agnostic contract is: rerank ON, an
-        // inserted id surfaces in the top-10.
-        SearchConfig s2;
-        s2.k = 10;
-        s2.n_probe = 8;
-        s2.fastscan_W = 300;
-        s2.rerank = true;
-        auto res = idx->search(&store[0], 10, s2);
-        std::unordered_set<RowId> ids;
-        for (const auto& c : res) ids.insert(c.row_id);
-        bool any_inserted = false;
-        for (uint32_t i = 0; i < n_ins; ++i)
-            any_inserted |= ids.count(static_cast<RowId>(m.n + i)) > 0;
-        EXPECT_TRUE(any_inserted)
-            << spec.quantizer << ": no inserted vector searchable";
-    }
-
-    // --- delete: supported for the global pq family, throws otherwise ---
-    if (spec.supports_delete) {
-        idx->delete_batch({0, 1, 2});
-        EXPECT_EQ(idx->live_count(), base_live + n_ins - 3);
-    } else {
-        EXPECT_THROW(idx->delete_batch({0}), std::exception)
-            << spec.quantizer << ": delete_batch should be unsupported";
-    }
-
-    // --- split path: force growth past leaf capacity via more inserts ---
-    {
-        std::vector<IVFTreeIndex::InsertPoint> more;
-        std::vector<float> store2(n_ins * m.dim);
-        for (uint32_t i = 0; i < n_ins; ++i) {
-            for (uint32_t d = 0; d < m.dim; ++d)
-                store2[i * m.dim + d] =
-                    m.query[m.dim + d] + 1e-3f * static_cast<float>(i);
-            more.push_back({&store2[i * m.dim],
-                            static_cast<RowId>(m.n + n_ins + i), {}, {}});
-        }
-        idx->insert_batch(more);  // may split leaves; must not throw
-        EXPECT_EQ(idx->live_count(), base_live + 2 * n_ins -
-                                      (spec.supports_delete ? 3 : 0));
-    }
 
     std::filesystem::remove(tree);
 }
@@ -313,9 +259,9 @@ TEST(QuantizerFamilies, LocalScalarInnerProductBias) {
         FbinSource s(datasets_dir() + "/mini10k_base.fbin");
         IVFTreeIndex::build_streaming_pca(s, tree, cfg);
     }
-    auto idx = IVFTreeIndex::open(tree, 0, 1, 0, /*writable=*/true);
+    auto idx = IVFTreeIndex::open(tree, 0, 1, 0, /*writable=*/false);
     ASSERT_TRUE(idx);
-    EXPECT_GE(idx->live_count(), m.n);
+    EXPECT_GE(idx->n_vectors(), m.n);
     SearchConfig sc;
     sc.k = 10;
     sc.n_probe = 8;
@@ -358,7 +304,7 @@ TEST(QuantizerFamilies, PcaDisabledBuild) {
         FbinSource s(datasets_dir() + "/mini10k_base.fbin");
         IVFTreeIndex::build_streaming_pca(s, tree, cfg);
     }
-    auto idx = IVFTreeIndex::open(tree, 0, 1, 0, /*writable=*/true);
+    auto idx = IVFTreeIndex::open(tree, 0, 1, 0, /*writable=*/false);
     ASSERT_TRUE(idx);
     EXPECT_EQ(idx->pca_dims_default(), 0u);
     SearchConfig sc;
@@ -400,7 +346,7 @@ TEST(QuantizerFamilies, ProbeFractionRouting) {
         FbinSource s(datasets_dir() + "/mini10k_base.fbin");
         IVFTreeIndex::build_streaming_pca(s, tree, cfg);
     }
-    auto idx = IVFTreeIndex::open(tree, 0, 1, 0, /*writable=*/true);
+    auto idx = IVFTreeIndex::open(tree, 0, 1, 0, /*writable=*/false);
     ASSERT_TRUE(idx);
     EXPECT_FLOAT_EQ(idx->probe_fraction_default(), 0.5f);
 
@@ -454,7 +400,7 @@ TEST(QuantizerFamilies, FeedbackProbing) {
         FbinSource s(datasets_dir() + "/mini10k_base.fbin");
         IVFTreeIndex::build_streaming_pca(s, tree, cfg);
     }
-    auto idx = IVFTreeIndex::open(tree, 0, 1, 0, /*writable=*/true);
+    auto idx = IVFTreeIndex::open(tree, 0, 1, 0, /*writable=*/false);
     ASSERT_TRUE(idx);
 
     auto result_ids = [&](SearchConfig sc) {
@@ -576,7 +522,7 @@ TEST(QuantizerFamilies, ProbeLnAutoSizing) {
         FbinSource s(datasets_dir() + "/mini10k_base.fbin");
         IVFTreeIndex::build_streaming_pca(s, tree, cfg);
     }
-    auto idx = IVFTreeIndex::open(tree, 0, 1, 0, /*writable=*/true);
+    auto idx = IVFTreeIndex::open(tree, 0, 1, 0, /*writable=*/false);
     ASSERT_TRUE(idx);
     ASSERT_GT(idx->n_leaves(), 4u * 4u)
         << "fixture should force more than 4 leaves per root child";
@@ -607,6 +553,199 @@ TEST(QuantizerFamilies, ProbeLnAutoSizing) {
                         "f1=%.4f\n",
                 4, idx->n_leaves(), idx->n_probe_ln_default(), r_np, r_f1);
     std::filesystem::remove(tree);
+}
+
+
+// ===========================================================================
+// Gate-0c: fit the global scalar families from per-dimension HISTOGRAMS
+// ===========================================================================
+
+/// Per-dim uniform histogram over the exact [min, max] — the construction
+/// build_streaming_pca's --hist-out uses.
+static MarginalHistogram make_hist(const std::vector<float>& data, uint64_t n,
+                                   uint32_t dim, uint32_t bins,
+                                   std::vector<float>& edges,
+                                   std::vector<uint64_t>& counts) {
+    edges.resize(size_t(dim) * 2);
+    counts.assign(size_t(dim) * bins, 0);
+    for (uint32_t d = 0; d < dim; ++d) {
+        float lo = data[d], hi = data[d];
+        for (uint64_t i = 1; i < n; ++i) {
+            lo = std::min(lo, data[i * dim + d]);
+            hi = std::max(hi, data[i * dim + d]);
+        }
+        edges[2 * d] = lo;
+        edges[2 * d + 1] = hi;
+        const double w = (static_cast<double>(hi) - lo) / bins;
+        for (uint64_t i = 0; i < n; ++i) {
+            const double b = w > 0 ? (data[i * dim + d] - lo) / w : 0.0;
+            const uint32_t k = b <= 0.0 ? 0u
+                             : b >= static_cast<double>(bins - 1) ? bins - 1
+                                                                  : static_cast<uint32_t>(b);
+            ++counts[size_t(d) * bins + k];
+        }
+    }
+    return MarginalHistogram{dim, bins, edges.data(), counts.data()};
+}
+
+/// MSE of `levels` (dim × K) on the raw data.
+static double data_mse(const std::vector<float>& data, uint64_t n, uint32_t dim,
+                       const ScalarLloydMaxQuantizer& q) {
+    double total = 0;
+    const uint32_t K = q.K();
+    for (uint64_t i = 0; i < n; ++i)
+        for (uint32_t d = 0; d < dim; ++d) {
+            const float* lv = q.levels() + d * K;
+            const float x = data[i * dim + d];
+            uint32_t k = 0;
+            while (k + 1 < K && x > 0.5f * (lv[k] + lv[k + 1])) ++k;
+            total += (x - lv[k]) * (x - lv[k]);
+        }
+    return total / (static_cast<double>(n) * dim);
+}
+
+/// Mixed 1D marginals per dim: Gaussian, uniform, heavy-tail, exponential.
+static std::vector<float> mixed_data(uint64_t n, uint32_t dim, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::vector<float> data(n * dim);
+    for (uint32_t d = 0; d < dim; ++d) {
+        switch (d % 4) {
+            case 0: {
+                std::normal_distribution<float> g(0.1f * (d % 7), 0.02f + 0.01f * (d % 5));
+                for (uint64_t i = 0; i < n; ++i) data[i * dim + d] = g(rng);
+                break;
+            }
+            case 1: {
+                std::uniform_real_distribution<float> u(-0.2f, 0.3f);
+                for (uint64_t i = 0; i < n; ++i) data[i * dim + d] = u(rng);
+                break;
+            }
+            case 2: {
+                std::lognormal_distribution<float> l(0.f, 0.8f);
+                for (uint64_t i = 0; i < n; ++i) data[i * dim + d] = l(rng) - 1.3f;
+                break;
+            }
+            default: {
+                std::exponential_distribution<float> e(6.f);
+                for (uint64_t i = 0; i < n; ++i) data[i * dim + d] = (d % 8 ? 1 : -1) * e(rng);
+            }
+        }
+    }
+    return data;
+}
+
+TEST(ScalarHistogramFit, ConvergesToTheSampleFitAsBinsRefine) {
+    const uint64_t n = 6000;
+    const uint32_t dim = 16;
+    const auto data = mixed_data(n, dim, 3);
+    ScalarLloydMaxQuantizer ref(MetricKind::L2Sq, dim, 4);
+    ref.set_train_threads(1);
+    ref.train(data.data(), n);
+    const double mse_ref = data_mse(data, n, dim, ref);
+    const float spacing = (ref.levels()[1] - ref.levels()[0]);
+    double prev_mean_delta = 1e9f;
+    for (const uint32_t bins : {16u, 256u, 8192u}) {
+        SCOPED_TRACE(bins);
+        std::vector<float> edges;
+        std::vector<uint64_t> counts;
+        const auto h = make_hist(data, n, dim, bins, edges, counts);
+        ScalarLloydMaxQuantizer q(MetricKind::L2Sq, dim, 4);
+        q.set_train_threads(2);
+        q.train_from_histogram(h);
+        double sum_delta = 0;
+        for (uint32_t d = 0; d < dim; ++d) {
+            const float* lv = q.levels() + d * q.K();
+            for (uint32_t k = 0; k + 1 < q.K(); ++k) EXPECT_LT(lv[k], lv[k + 1]);
+            for (uint32_t k = 0; k < q.K(); ++k)
+                sum_delta += std::fabs(lv[k] - ref.levels()[d * q.K() + k]);
+        }
+        const double mean_delta = sum_delta / (dim * q.K());
+        // The histogram of the SAME values must reproduce the sample fit as
+        // the bins get finer (measured 60k x 768: 5.8% -> 3.0% -> 1.2% ->
+        // 0.29% of a level spacing at 32/64/256/16384 bins).
+        EXPECT_LT(mean_delta, prev_mean_delta);
+        prev_mean_delta = mean_delta;
+        if (bins >= 8192) EXPECT_LT(mean_delta, 0.02 * spacing);
+        // ... and never be a materially worse quantizer of those values.
+        // Coarse bins pay the within-bin (piecewise-uniform) approximation on
+        // the heavy-tailed dims; the loss is gone by 256 bins.
+        const double ratio = data_mse(data, n, dim, q) / mse_ref;
+        fprintf(stderr, "[hist-fit] bins=%u mean|dlevel|=%.2e (%.2f%% of spacing) mse ratio=%.4f\n",
+                bins, mean_delta, 100.0 * mean_delta / spacing, ratio);
+        EXPECT_GT(ratio, 0.97);
+        EXPECT_LT(ratio, bins <= 64 ? 1.10 : 1.03);
+    }
+}
+
+TEST(ScalarHistogramFit, ShapeFitStaysSelfConsistent) {
+    const uint64_t n = 4000;
+    const uint32_t dim = 12;
+    const auto data = mixed_data(n, dim, 5);
+    std::vector<float> edges;
+    std::vector<uint64_t> counts;
+    const auto h = make_hist(data, n, dim, 256, edges, counts);
+    ScalarLloydMaxQuantizer q(MetricKind::L2Sq, dim, 4);
+    q.train_shape_from_histogram(h);
+    ASSERT_TRUE(q.arithmetic_scan());
+    ASSERT_FALSE(q.is_uniform());
+    const uint32_t K = q.K();
+    for (uint32_t k = 1; k < K; ++k) EXPECT_GE(q.shape()[k], q.shape()[k - 1]);
+    for (uint32_t d = 0; d < dim; ++d) {
+        const float* lv = q.levels() + d * K;
+        for (uint32_t k = 0; k < K; ++k)
+            EXPECT_NEAR(lv[k] - lv[0], q.steps()[d] * (q.shape()[k] - q.shape()[0]),
+                        1e-6f + 1e-5f * std::fabs(q.steps()[d]));
+    }
+    // levels = lo + step·f must round-trip: a decoded level re-encodes to
+    // its own index (the gate-0b idempotency invariant).
+    std::vector<uint8_t> code(q.code_size());
+    std::vector<float> dec(dim);
+    for (uint64_t i = 0; i < 200; ++i) {
+        q.encode(&data[i * dim], code.data());
+        std::vector<uint8_t> first = code;
+        q.decode(code.data(), dec.data());
+        q.encode(dec.data(), code.data());
+        EXPECT_EQ(first, code);
+    }
+}
+
+TEST(ScalarHistogramFit, CoderDispatchAndInputValidation) {
+    const uint64_t n = 500;
+    const uint32_t dim = 8;
+    const auto data = mixed_data(n, dim, 9);
+    std::vector<float> edges;
+    std::vector<uint64_t> counts;
+    const auto h = make_hist(data, n, dim, 64, edges, counts);
+    auto make = [&](const char* fam) {
+        CoderParams p;
+        p.dim = dim;
+        auto c = make_leaf_coder(fam, p, /*for_open=*/false);
+        c->set_train_threads(1);
+        return c;
+    };
+    EXPECT_TRUE(make("scalar_lloydmax")->train_from_histogram(h));
+    EXPECT_TRUE(make("scalar_shape")->train_from_histogram(h));
+    // No global state / fit not expressible on marginals: refuse, don't
+    // silently fall back to the sample.
+    EXPECT_FALSE(make("scalar_uniform")->train_from_histogram(h));
+    EXPECT_FALSE(make("local_scalar")->train_from_histogram(h));
+
+    ScalarLloydMaxQuantizer q(MetricKind::L2Sq, dim, 4);
+    auto bad_dim = h;
+    bad_dim.dim = dim + 1;
+    EXPECT_THROW(q.train_from_histogram(bad_dim), Error);
+    auto bad_bins = h;
+    bad_bins.bins = 1;
+    EXPECT_THROW(q.train_from_histogram(bad_bins), Error);
+
+    // A constant dimension (zero range) must not produce NaN/inf levels.
+    std::vector<float> cdata(n * dim, 0.5f);
+    const auto ch = make_hist(cdata, n, dim, 64, edges, counts);
+    q.train_from_histogram(ch);
+    for (uint32_t i = 0; i < dim * q.K(); ++i) {
+        EXPECT_FALSE(std::isnan(q.levels()[i]));
+        EXPECT_FALSE(std::isinf(q.levels()[i]));
+    }
 }
 
 }  // namespace

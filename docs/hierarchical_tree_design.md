@@ -46,7 +46,10 @@ Top-down partitioning along the manifold:
   pointer is updated. The root's pointer is updated in the superblock.
 - **mmap read-only at search time** → zero-copy, OS page cache, no pread.
 - **Buffered writes** for build/vacuum (`fdatasync` at commit). No O_DIRECT
-  (measured 5.2× slower for sequential streams).
+  (measured 5.2× slower for sequential streams). *Note (2026-12-02): that
+  result is for 4 KB page writes of this format. The segmented format
+  uses O_DIRECT at segment-sized writes instead — see
+  `docs/segmented_index_design.md` §6 in the workspace repo.*
 
 **NVMe I/O strategy: sequential 1MB+ transfers, not 4KB.**
 NVMe sequential bandwidth (3-7 GB/s gen4) saturates at ~128KB-1MB transfer

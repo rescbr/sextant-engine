@@ -100,6 +100,20 @@ bool GlobalPqCoder::deserialize_global(const uint8_t* data, uint64_t size) {
     return true;
 }
 
+void GlobalPqCoder::encode_with_leaf(const uint8_t*, const float* vec,
+                                     uint8_t* code_out) const {
+    quantizer_->encode(vec, code_out);  // global codebook: leaf-independent
+}
+
+bool GlobalPqCoder::anchor_global_quantizer(const LeafCoder& prev) {
+    const auto* p = dynamic_cast<const GlobalPqCoder*>(&prev);
+    if (!p) return false;
+    std::vector<uint8_t> blob;
+    p->quantizer_->serialize(blob);
+    quantizer_->deserialize(blob.data(), blob.size());
+    return true;
+}
+
 void GlobalPqCoder::encode(const float* vec, uint8_t* code_out,
                            float* ip_bias_out) {
     (void)ip_bias_out;  // global PQ leaves carry no per-vector bias

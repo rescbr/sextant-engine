@@ -35,6 +35,7 @@
 namespace sextant {
 class PqQuantizer;
 class ScalarLloydMaxQuantizer;
+struct MarginalHistogram;
 }
 
 namespace sextant::tree {
@@ -251,6 +252,13 @@ public:
     /// train internally parallel or are local/serial-by-context). Callers
     /// pin it to the build's configured thread count.
     virtual void set_train_threads(uint32_t) {}
+    /// Gate-0c: fit the global quantizer from per-dimension HISTOGRAMS of
+    /// the values instead of a sample (scalar_*: separable per dim, so the
+    /// fit is a function of the marginals). Returns false when the family
+    /// has no global state or its fit is not expressible on marginals.
+    virtual bool train_from_histogram(const MarginalHistogram&) {
+        return false;
+    }
     /// Serialize global state (codebook/ruler blob) for the superblock;
     /// returns false when the family stores no global blob (local families).
     virtual bool serialize_global(std::vector<uint8_t>& out) const = 0;
@@ -258,6 +266,27 @@ public:
     /// True for local families, whose build emission keeps the raw FP16
     /// vectors in the leaf buffers (per-leaf state is fitted at flush).
     virtual bool stores_raw_vectors_during_build() const { return false; }
+    /// Re-encode one vector with the leaf's OWN quantizer (the insert /
+    /// append path — frozen levels/codebook, no refit) and write the packed
+    /// code (code_size() bytes). Default: unsupported (throws) — implemented
+    /// by the families that carry per-leaf state or a global state.
+    virtual void encode_with_leaf(const uint8_t* leaf, const float* vec,
+                                  uint8_t* code_out) const;
+    /// Default: throws (family did not opt into the gate-0b round-trip check).
+    /// For a code that changed under encode_with_leaf(): the distance (in
+    /// the coder's input units) from `vec` to the nearest decision boundary
+    /// over the dimensions whose code index changed. Default returns 0
+    /// (not meaningful) — implemented per family where boundaries exist.
+    virtual float roundtrip_margin(const uint8_t* leaf, const uint8_t* code_before,
+                                   const uint8_t* code_after,
+                                   const float* vec) const;
+    /// Anchor hook for families with a GLOBAL quantizer (scalar_*, pq): copy
+    /// the previous generation's global state verbatim instead of training
+    /// it on the reconstructions. Returns false when unsupported.
+    virtual bool anchor_global_quantizer(const LeafCoder& prev) {
+        (void)prev;
+        return false;
+    }
     /// Encode one vector at build time. `code_out` is code_size() bytes
     /// (flat) or unused (block families interleave at flush). `ip_bias_out`
     /// is set when params.has_ip_bias.
@@ -274,6 +303,12 @@ public:
         const uint8_t* codes = nullptr;        // count × code_size()
         const float16_t* ip_biases = nullptr;  // count (has_ip_bias) or null
         uint32_t summary_size = 0;
+        // Gate-0b anchoring (local families only): previous-generation leaf
+        // extent whose fitted quantizer parameters (lo/steps or
+        // centroid+codebook) must be reused verbatim instead of fitting them
+        // on `fp16_vecs`. Rows are encoded against the anchored grid. null =
+        // fit normally. The matched old leaf must be the same family.
+        const uint8_t* anchor_leaf = nullptr;
     };
     /// Write this coder's leaf regions (per-leaf state + codes + ip biases)
     /// into `leaf_out` (header + summary + payload header fields are already

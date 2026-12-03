@@ -10,13 +10,19 @@
 /// At search time:
 /// 1. FP16 distance from query to all root centroids → sort → top n_probe_l0.
 /// 2. For each probed root child: FP16 distance to its children → top n_probe_ln.
-/// 3. Dispatch fadvise prefetch for all selected leaf extents.
-/// 4. Scan leaves (FastScan), maintain top-W heap. Merge → rerank → return top-k.
+/// 3. Read the selected leaf extents through the I/O access layer
+///    (sextant::io: O_DIRECT, coalesced runs; no page cache, no ARC).
+/// 4. Scan leaves (FastScan), maintain top-W heap. Merge -> rerank -> return top-k.
 ///
-/// The index file is a single mmap'd page-based file (see superblock.hpp).
+/// The index file is a single page-based file (see superblock.hpp). NOTHING
+/// mmaps it: a file that any process has mapped has every direct request on
+/// it converted to buffered I/O by ZFS, which would defeat the cache-bypass
+/// contract. All bytes come in through `sextant::io` into engine-owned
+/// buffers (resident: routing nodes + leaf header pages + plane header;
+/// pooled: leaf extents and plane blocks).
 /// Quantizer-agnostic: supports PQ (4/8-bit) and PRQ (4-bit).
 
-#include "tree/page_file.hpp"
+#include "io/engine.hpp"
 #include "tree/page_allocator.hpp"
 #include "tree/plane.hpp"
 #include "tree/superblock.hpp"
@@ -32,14 +38,19 @@
 #include <sextant/vector_source.hpp>
 
 #include <atomic>
+#include <functional>
 #include <memory>
+#include <unordered_map>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+namespace sextant::io { class Engine; struct IoConfig; struct IoStatsSnapshot; }
+
 namespace sextant { class PqQuantizer; }
 namespace sextant { class ScalarLloydMaxQuantizer; }
+namespace sextant { struct MarginalHistogram; }
 
 namespace sextant::tree {
 
@@ -52,8 +63,21 @@ struct ProbeEntry {
     PageId   page;
     uint64_t pages;
     uint16_t is_leaf;
-    const float16_t* centroid;  // inline FP16 centroid (points into mmap)
+    const float16_t* centroid;  // inline FP16 centroid (points into the
+                                // resident routing-node buffer)
 };
+
+/// One leaf extent held by a reader. Either a LeafExtentCache pin (cache
+/// on, extent admitted) or a scratch buffer filled by one direct read
+/// (cache off, or the cache refused the fill). Releasing the pin drops
+/// the handle; the extent pointer stays valid until then. It is NEVER a
+/// pointer into a mapping: there is none.
+struct LeafPin {
+    LeafExtentCache::Handle cache;   // cache entry (null handle = scratch)
+    io::Buf buf;                     // scratch buffer (empty when cached)
+    const uint8_t* data = nullptr;   // extent base (TreeLeafHeader)
+};
+
 /// A routed leaf candidate: the extent to scan + routing context.
 struct LeafCandidate {
     PageId   page;           // leaf extent start page
@@ -65,9 +89,12 @@ struct LeafCandidate {
 /// The hierarchical IVF tree index.
 ///
 /// Built via `build_streaming_pca()` (streaming Lloyd build), searched via
-/// `search()`. On open, the entire file is mmap'd read-only; routing reads
-/// internal nodes and leaf headers from the mmap; leaf code scanning reads
-/// from the mmap too.
+/// `search()`. On open, the superblock/manifest, the routing nodes, the
+/// leaf header pages and the plane header are read ONCE through
+/// `sextant::io` (O_DIRECT) and kept resident for the index's lifetime
+/// (`resident_bytes()`); leaf extents and plane blocks are read on demand
+/// as pooled `io::Buf`s (coalesced page-ordered runs). The file is never
+/// mmapped.
 /// Per-thread override for the i8 SDOT scan kernel (C ABI harnesses
 /// serving mixed rows): >0 forces on, 0 forces off, -1 (default) = auto
 /// (int8 kernel on AVX512/VNNI, float FMA otherwise). See the kernel
@@ -129,6 +156,37 @@ public:
         std::vector<float> initial_centroids;
         uint32_t k_root_max_depth2 = 2048;  // k_root above this forces depth-3
         float closure_multiplier = 0.15f;  // closure epsilon = multiplier × mean_gap
+        // Gate-0b `--anchor-quantizers <prev.tree>`: carry the quantizer
+        // GRID over from a previous-generation tree instead of fitting it on
+        // this build's (reconstruction) input — global families copy the
+        // previous global state; local families reuse the closest previous
+        // leaf's lo/steps (local_scalar) or centroid+codebook (local_pq).
+        // Clustering, PCA and codes are still computed from the input.
+        std::string anchor_quantizers_path;
+        // Opened previous tree (owned by the caller; must outlive the build).
+        const IVFTreeIndex* anchor_quantizers = nullptr;
+        // Accept a new↔old leaf match only when the new centroid lies within
+        // this fraction of the old centroid's distance from the corpus mean
+        // (old tree's PCA space). Unmatched leaves are fitted normally.
+        float anchor_max_rel_dist = 0.5f;
+
+        // Gate-0c histogram-fit experiment (global scalar families).
+        // `fit_histogram` (owned by the caller): fit the global quantizer from
+        // per-dimension histograms of the values instead of the 20k sample.
+        // `hist_sinks` (owned by the caller; empty = off): accumulate a
+        // per-dimension histogram of the build input for every sink in ONE
+        // extra streaming pass (the min/max pass is walked anyway).
+        // The caller's buffers are filled: edges dim × {lo, hi} (exact min and
+        // max of the dim, uniform bins), counts dim × bins over every row and
+        // over the training sample respectively.
+        const MarginalHistogram* fit_histogram = nullptr;
+        struct HistSink {
+            uint32_t bins = 0;
+            std::vector<float>* edges = nullptr;      // dim × {lo, hi}
+            std::vector<uint64_t>* counts = nullptr;  // dim × bins, every row
+            std::vector<uint64_t>* sample = nullptr;  // dim × bins, sample
+        };
+        std::vector<HistSink>* hist_sinks = nullptr;
         Schema filter_schema;        // empty = no filter columns (today's behavior)
 
         /// Filter column data (Phase C). When non-empty, filter column values
@@ -190,10 +248,6 @@ public:
     /// as search_stats(): snapshot_and_reset() per window.
     const BatchStats& batch_stats() const { return batch_stats_; }
 
-    /// Plane-cache hit/miss counters (cumulative since open; zeros when
-    /// the plane cache is off). Lets benchmarks report leaf-tier and
-    /// plane-tier hit rates separately.
-    void plane_cache_hitmiss(uint64_t& hits, uint64_t& misses) const;
 
     /// PCA-preconditioned streaming build: project vectors onto top-k PCs
     /// before routing. On high-LID data (d_eff≈2), this exposes the manifold
@@ -205,36 +259,56 @@ public:
                                              const std::string& output_path,
                                              const BuildConfig& cfg);
 
-    /// Open an existing tree index for searching. Mmaps the file.
+    /// Open an existing tree index for searching. Direct I/O only (see the
+    /// class comment). Throws IoError when the filesystem rejects O_DIRECT.
     ///
-    /// `leaf_cache_bytes` (0 = off, the default and today's behavior) sizes
-    /// an engine-owned LeafExtentCache for the search path: leaf extents are
-    /// served from a DRAM-budgeted W-TinyLFU cache (pread on miss) instead of
-    /// the mmap. This is the only BENCHMARK_RULES-reportable warm layer;
-    /// internal/routing nodes always use the mmap (they are part of the
-    /// routing DRAM budget). Mutations (insert/delete/split/vacuum/defrag)
-    /// invalidate the cache wholesale via remap_().
+    /// `leaf_cache_bytes` (0 = off) sizes an engine-owned LeafExtentCache
+    /// for the search path: leaf extents are served from a DRAM-budgeted
+    /// W-TinyLFU cache (one direct read on miss) instead of a per-query
+    /// scratch buffer. This is the only BENCHMARK_RULES-reportable warm
+    /// data layer; routing nodes, leaf header pages and the plane header
+    /// are always resident (counted in `resident_bytes()`).
     ///
-    /// `writable=false` (default): open the file read-only — the search/
-    /// serving contract (immutable index; works on read-only mounts).
-    /// `writable=true`: internal mutation path (insert/delete/vacuum/defrag/
-    /// plane attach) — opens O_RDWR.
+    /// `plane_cache_bytes` is accepted and IGNORED (the plane sweep reads
+    /// every leaf's blocks once per batch; a cache never paid off).
+    ///
+    /// `writable=false` (default): read-only serving handle.
+    /// `writable=true`: build-internal reopen for `attach_plane_from`
+    /// (the in-build plane tail); adds a buffered writer handle. There is
+    /// no mutation API on this class any more.
+    /// `io_cfg` (null = defaults): access-layer configuration (unit
+    /// override, QD, pool bytes); see io/io_config.hpp.
     static std::unique_ptr<IVFTreeIndex> open(const std::string& path,
-                                              uint64_t leaf_cache_bytes = 0,
-                                              uint32_t cache_window_pct = 1,
-                                              uint64_t plane_cache_bytes = 0,
-                                              bool writable = false);
+                                               uint64_t leaf_cache_bytes = 0,
+                                               uint32_t cache_window_pct = 1,
+                                               uint64_t plane_cache_bytes = 0,
+                                               bool writable = false,
+                                               const io::IoConfig* io_cfg = nullptr);
+
+    // --- I/O observability (access layer) ---
+    /// Engine I/O counters since open (bytes read, over-read, in-flight,
+    /// latency histogram, last ZFS sample).
+    io::IoStatsSnapshot io_stats() const;
+    /// Bytes of file data held resident for the index's lifetime: routing
+    /// nodes (+ root), leaf header pages, plane header. Part of the cache
+    /// budget; report it next to the leaf cache size.
+    uint64_t resident_bytes() const { return resident_bytes_; }
+    /// Refresh the ZFS iostats sample inside io_stats() (two /proc files).
+    /// Call before and after a measured window and diff `zfs`.
+    void sample_zfs() const { if (io_) io_->sample_zfs(); }
+    /// The access-layer engine (null before open completes). Tools use it
+    /// for their own reads of the SAME file without a second open.
+    io::Engine* io_engine() const { return io_.get(); }
 
     // --- Search ---
 
     /// Search for the k nearest neighbors of `query` (dim floats).
     /// Returns up to k candidates sorted by ascending distance.
     ///
-    /// If `payload_locs` is non-null, it is populated with (leaf_ptr, local_idx)
-    /// for each returned result (same length/order as the returned vector),
-    /// enabling O(1) payload fetch via fetch_payload(). The search path is
-    /// unchanged otherwise — payload locations are only collected for the final
-    /// top-k after scan + rerank complete.
+    /// `payload_locs`: BROKEN pending segmented storage / ABI v2. Leaf
+    /// pointers cannot outlive the search now that extents live in
+    /// released buffers; the vector is filled with null pointers. The
+    /// search path is unchanged otherwise.
     std::vector<Candidate> search(const float* query, uint32_t k,
                                   const SearchConfig& config,
         std::vector<std::pair<const uint8_t*, uint32_t>>* payload_locs
@@ -309,26 +383,103 @@ public:
     struct DebugLeafInfo { PageId page; uint64_t pages; uint32_t count; };
     std::vector<DebugLeafInfo> debug_leaf_info() const;
 
-    /// Row ids stored in leaf `leaf_id` (reads the leaf extent's row_id
-    /// array). With closure replication a row id can appear in several
-    /// leaves. Returns empty for an out-of-range leaf_id.
+    /// Row ids stored in leaf `leaf_id` (one direct read of the extent,
+    /// then its row_id array). With closure replication a row id can appear
+    /// in several leaves. Returns empty for an out-of-range leaf_id.
     std::vector<RowId> debug_leaf_row_ids(uint32_t leaf_id) const;
 
-    /// Fetch the opaque payload blob for a result. O(1): reads the leaf's
-    /// payload extent from the mmap, indexes by slot.
-    /// `leaf_ptr` = mmap base of the leaf extent (from a search payload_loc).
-    /// `slot` = vector index within the leaf.
-    /// Returns the payload blob (non-owning view into mmap), or empty when
-    /// the leaf has no payload extent.
+    /// Read leaf `leaf_id` through the access layer into a pooled buffer
+    /// and call `fn(leaf_ptr)` with the extent base (a TreeLeafHeader)
+    /// while the buffer is valid. Everything per-leaf goes through here:
+    /// row ids, codes, decode. Returns false for an out-of-range leaf.
+    using LeafFn = std::function<void(const uint8_t* leaf_ptr)>;
+    bool debug_with_leaf(uint32_t leaf_id, const LeafFn& fn) const;
+    /// A private heap copy of the leaf extent (pages x kPageSize bytes).
+    /// Build-time anchoring (`--anchor-quantizers`, local families) keeps
+    /// the matched leaf's parameters alive for a flush.
+    std::vector<uint8_t> debug_leaf_copy(uint32_t leaf_id) const;
+    /// Row ids of a leaf already in memory (`leaf_ptr` from
+    /// debug_with_leaf / a search pin).
+    std::vector<RowId> debug_leaf_row_ids_at(const uint8_t* leaf_ptr) const;
+    /// Read + decode EVERY slot of leaf `leaf_id` once: writes count x
+    /// dim() floats to `out` (capacity: the tree's max leaf count x dim),
+    /// returns the slot count (0 = out of range). Same per-slot decode as
+    /// fetch_vector.
+    uint32_t debug_decode_leaf(uint32_t leaf_id, float* out) const;
+    /// Decode every slot of a leaf already in memory into `out` (count x
+    /// dim floats, slot order); returns the slot count.
+    uint32_t debug_decode_leaf_rows(const uint8_t* leaf_ptr, float* out) const;
+    /// Upper bound on slots per leaf (max stored count; leaf_capacity
+    /// before the header pages are loaded). Size decode buffers with it.
+    uint32_t max_leaf_slots() const {
+        uint32_t m = 0;
+        if (!leaf_counts_.empty()) {
+            for (uint32_t c : leaf_counts_) m = std::max(m, c);
+            return m;
+        }
+        // Header pages not loaded: bound by bytes (a slot needs >= one code).
+        const uint32_t cs = std::max(1u, coder_->code_size());
+        for (const auto& e : leaf_table_)
+            m = std::max(m, static_cast<uint32_t>(e.pages * kPageSize / cs));
+        return m;
+    }
+    /// Stored slot count of leaf `leaf_id` (resident header page when the
+    /// tree has a plane, else one header-page read).
+    uint32_t debug_leaf_count(uint32_t leaf_id) const;
+    /// Read an arbitrary page range of the tree file into a pooled buffer
+    /// (page-aligned; whole pages). Diagnostics/benchmarks.
+    io::Buf debug_read_pages(PageId page, uint32_t pages) const;
+    /// The whole routing-plane extent in one pooled buffer (v1 blob
+    /// layout: header + every leaf's blocks; v2: header only). For
+    /// diagnostics that scan blocks through PlaneIndex directly.
+    io::Buf debug_plane_extent() const {
+        return read_pages_(superblock_.plane_page(), superblock_.plane_pages());
+    }
+    /// Superblock plane extent geometry (page, pages); pages == 0 when the
+    /// tree has no plane.
+    std::pair<PageId, uint32_t> plane_extent_pages() const {
+        return {superblock_.plane_page(), superblock_.plane_pages()};
+    }
+
+    /// Decode the stored (lossy) vector for a leaf slot by leaf id — the
+    /// same decode path as fetch_vector(), addressed without a search
+    /// payload_loc. Writes `dim()` floats to `out`. Returns false when the
+    /// leaf id or slot is out of range. Purpose: whole-tree reconstruction
+    /// dumps (CLI `tree-dump-decoded`, generation-decay measurements).
+    bool debug_decode_leaf_slot(uint32_t leaf_id, uint32_t slot,
+                                float* out) const;
+
+    /// Per-slot code diagnostics for one leaf (gate-0b instrumentation).
+    /// Fills, in slot order: `row_ids` (count entries), `code_hash`
+    /// (64-bit FNV-1a of the packed code bytes), `code_dist` (number of
+    /// bytes by which encode(decode(code)) differs from `code` — 0 means
+    /// the leaf's coder round-trips this slot exactly) and `margin`
+    /// (for differing slots: the input-to-boundary margin reported by the
+    /// coder; 0 otherwise). Returns the slot count, 0 for an out-of-range
+    /// leaf. The re-encode uses the coder's ordinary build/insert path
+    /// against THIS leaf's quantizer (no refit).
+    struct DebugLeafCodes {
+        std::vector<RowId> row_ids;
+        std::vector<uint64_t> code_hash;
+        std::vector<uint32_t> code_dist;   // differing bytes (0 = stable)
+        std::vector<float> margin;         // input-to-boundary margin (diffs)
+        std::vector<uint8_t> codes;         // count × code_size() packed codes
+    };
+    DebugLeafCodes debug_leaf_codes(uint32_t leaf_id) const;
+    /// Per-slot code diagnostics of a leaf already in memory.
+    DebugLeafCodes debug_leaf_codes_at(const uint8_t* leaf_ptr) const;
+
+    /// BROKEN pending segmented storage / ABI v2: always returns empty.
+    /// (Leaf pointers no longer outlive a search; payload extents are not
+    /// read on the direct path yet.)
     std::string_view fetch_payload(const uint8_t* leaf_ptr,
                                     uint32_t slot) const;
 
     /// Decode the stored (fp16-accurate) vector for a result. O(1) per
-    /// result: decodes from the leaf's code region. `leaf_ptr`/`slot` come
-    /// from a search payload_loc, same as fetch_payload. Writes `dim()`
-    /// floats to `out`. Returns false when the slot is out of range.
-    /// Purpose: diversity rerank (MMR) and client-side clustering without
-    /// keeping the raw embedding matrix.
+    /// result: decodes from the leaf's code region. `leaf_ptr` is a leaf
+    /// extent base that is valid RIGHT NOW (inside a search pin or a
+    /// debug_with_leaf callback). Writes `dim()` floats to `out`. Returns
+    /// false when the slot is out of range.
     bool fetch_vector(const uint8_t* leaf_ptr, uint32_t slot,
                       float* out) const;
 
@@ -338,6 +489,8 @@ public:
     /// Tree identity (32-char lowercase hex; empty on pre-UUID trees).
     const std::string& tree_uuid() const { return manifest_.uuid; }
     uint16_t m4() const { return manifest_.m4; }
+    /// Scan-code bits per PQ code (manifest; 4 or 8).
+    uint8_t scan_pq_bits() const { return manifest_.scan_pq_bits; }
     uint16_t depth() const { return manifest_.depth; }
     uint32_t k_root() const { return manifest_.k_root; }
     uint32_t n_leaves() const { return manifest_.n_leaves; }
@@ -404,123 +557,30 @@ public:
     // internal tests and as the seed for v3 raw-insert bootstrap.
     // Canonical include for mutation consumers: "tree/ivf_tree_mutate.hpp".
 
-    /// Attaches a routing plane to an ALREADY-BUILT, plane-less index:
-    /// trains the PCA basis + per-dim codebooks on `base` (n×dim
-    /// row-major, spread-sampled), encodes every stored member
-    /// (sequential row-order pass over `base`), writes the plane extent
-    /// and re-commits the superblock. The index is IMMUTABLE afterwards
-    /// (mutable ops throw while a plane is attached) — v1 semantics.
-    /// Reopen (or rely on the in-place reload) to search with the plane.
-    void attach_plane(const float* base, uint32_t n, uint32_t dim,
-                      PlaneEncoding enc, uint16_t rank = 128,
-                      uint32_t train_rows = 20000);
-
-    /// attach tail shared by post-hoc attach_plane and the in-build
-    /// encoder: serializes the (already-trained + encoded) writer, appends
-    /// the plane extent, re-commits the superblock, re-mmaps and binds.
-    /// leaf_counts = per-leaf stored-member counts in leaf-table order.
+    // --- INTERNAL (build-time plane tail only; not public API) ---
+    /// In-build plane tail (v1 blob layout): serializes the (already
+    /// trained + encoded) writer, appends the plane extent through the
+    /// buffered build handle, re-commits the superblock and binds the
+    /// plane header. Requires the writable open. leaf_counts = per-leaf
+    /// stored-member counts in leaf-table order.
     void attach_plane_from(PlaneWriter& writer,
                            const std::vector<uint32_t>& leaf_counts);
-
-    // --- Dynamic insert/delete (single-writer, multi-reader) ---
-
-    /// A single point to insert: vector + row_id + optional filter column
-    /// values + optional payload. filter_values must match the index's schema
-    /// (one ColumnData per column, each with exactly 1 row). payload may be
-    /// empty.
-    struct InsertPoint {
-        const float* vector;
-        RowId row_id;
-        std::vector<ColumnData> filter_values;  // empty = no filter cols
-        std::string_view payload;                   // empty = no payload
-    };
-
-    /// Insert a batch of points. Routes each to its nearest leaf, groups by
-    /// leaf, grows each affected leaf once, appends codes/row_ids/filter
-    /// values/payloads, updates summaries (eager), and commits. Leaves that
-    /// exceed 2×leaf_capacity after insertion are split.
-    ///
-    /// Single-writer: no concurrent inserts/deletes. Readers see the old mmap
-    /// until remap_after_commit() (called automatically).
-    void insert_batch(const std::vector<InsertPoint>& points);
-
-    /// Delete a batch of row_ids. Routes each to its leaf, finds the slot by
-    /// scanning row_ids, swap-removes (last slot → deleted slot), decrements
-    /// count, marks summary_dirty. Commits once at the end.
-    void delete_batch(const std::vector<RowId>& row_ids);
-
-    /// Vacuum result statistics.
-    struct VacuumResult {
-        uint64_t leaves_scanned = 0;
-        uint64_t summaries_repaired = 0;
-        uint64_t cardinality_entries_rebuilt = 0;
-        double   elapsed_sec = 0;
-    };
-
-    /// Vacuum configuration.
-    struct VacuumConfig {
-        /// Rebuild the cardinality table by re-scanning all filter columns.
-        /// Expensive (reads every leaf) but fixes selectivity drift from deletes.
-        bool rebuild_cardinality = false;
-        /// Number of leaves to process per commit batch.
-        uint32_t batch_size = 256;
-    };
-
-    /// Repair stale filter summaries on dirty leaves. After delete_batch marks
-    /// leaves as summary_dirty, vacuum recomputes their summaries from surviving
-    /// filter column data, restoring pruning effectiveness. Optionally rebuilds
-    /// the cardinality table.
-    ///
-    /// Single-writer: same contract as insert_batch / delete_batch.
-    VacuumResult vacuum() { return vacuum(VacuumConfig{}); }
-    VacuumResult vacuum(const VacuumConfig& config);
-
-    /// Defrag result statistics.
-    struct DefragResult {
-        uint64_t leaves_relocated = 0;
-        uint64_t pages_reclaimed = 0;
-        double   elapsed_sec = 0;
-    };
-
-    /// Defrag configuration.
-    struct DefragConfig {
-        /// Attempt to shrink the file by truncating trailing free pages.
-        bool shrink_file = true;
-        /// Number of leaves to process per commit batch.
-        uint32_t batch_size = 256;
-    };
-
-    /// Compact fragmented leaf extents into contiguous pages and optionally
-    /// shrink the file. Reclaims space wasted by delete/split churn.
-    ///
-    /// Single-writer: same contract as insert_batch / delete_batch.
-    DefragResult defrag() { return defrag(DefragConfig{}); }
-    DefragResult defrag(const DefragConfig& config);
-
-    /// Returns the number of live vectors across all leaves (sum of leaf
-    /// counts). Requires a mutable open (reads leaf headers via file_).
-    /// Internal mutation diagnostics only — for the O(1) logical row
-    /// count use manifest().n_vectors (kept current by build/insert/delete).
-    uint64_t live_count() const;
-    // --- END INTERNAL: mutation (v3 seed; not public API) ---
 
     /// Logical row count from the manifest (O(1)). Counts input rows
     /// indexed, NOT closure-replicated leaf slots. 0 = legacy manifest
     /// built before n_vectors was persisted.
     uint64_t n_vectors() const { return manifest_.n_vectors; }
+    // --- END INTERNAL ---
 
 private:
     // --- Open state ---
     std::string path_;
     mutable SearchStats search_stats_;  // relaxed atomics; search() is const
     mutable BatchStats batch_stats_;     // relaxed atomics; search_batch() is const
-    // Serializes Phase-3 leaf sweeps ACROSS concurrent search_batch calls
-    // (window pipelining): the sweep's page-ordered pread stream must be
-    // the only leaf I/O in flight — two concurrent sweeps interleave into
-    // random I/O (measured: a depth-2 CLI pipeline failed to finish).
-    // Uncontended for single-window callers. Phases 0-2 (routing) are
-    // untouched and may overlap a sweep freely — they never read leaf
-    // pages, only the (mmap'd) plane extent and centroids.
+    /// Serializes Phase-3 leaf sweeps ACROSS concurrent search_batch calls
+    /// (window pipelining): the sweep's page-ordered read stream must be
+    /// the only leaf I/O in flight. Uncontended for single-window callers.
+    /// Phases 0-2 (routing) may overlap a sweep freely.
     mutable std::mutex scan_stream_mu_;
     // One-shot guard for the oversized-manifest-probe-budget stderr note.
     mutable std::atomic<bool> probe_budget_warned_ = false;
@@ -529,19 +589,31 @@ private:
     /// extreme vectors-probed-per-query budget and no caller override is
     /// present. Called at every search()/search_batch() entry.
     bool maybe_warn_probe_budget_(const SearchConfig& config) const;
-    int fd_ = -1;
-    const uint8_t* mmap_base_ = nullptr;  // mmap'd file base (read-only)
-    uint64_t mmap_size_ = 0;
-    // Engine-owned leaf-extent cache (null = off: search reads leaves via
-    // mmap_base_, exactly the pre-cache behavior). See open().
+    // --- I/O access layer: the ONLY path to the file's bytes ---
+    std::unique_ptr<io::Engine> io_;
+    io::IoConfig io_cfg_;
+    /// Resident routing nodes: every internal-node extent of the tree
+    /// (root included), read page-aligned into one block; `node_base_` maps
+    /// an extent's first page to its slice. Root child centroids point
+    /// in here.
+    io::Buf nodes_buf_;
+    std::unordered_map<PageId, const uint8_t*> node_base_;
+    /// Resident leaf header pages: page 0 of every leaf extent (count +
+    /// plane_offset), read once at open when the tree carries a plane.
+    mutable io::Buf leaf_hdr_buf_;
+    mutable std::vector<uint32_t> leaf_counts_;   // stored slots per leaf
+    mutable std::mutex hdr_mu_;            // guards the lazy header load
+    /// Fills LeafExtentCache misses (direct read through the engine).
+    std::unique_ptr<LeafFiller> leaf_filler_;
+    friend struct TreeLeafFiller;
+    void fill_leaf_cached_(uint64_t off_bytes, uint32_t bytes, uint8_t* dst) const;
+    /// Bytes held resident (nodes + leaf header pages + plane header).
+    mutable uint64_t resident_bytes_ = 0;
+    // Engine-owned leaf-extent cache (null = off: search reads leaves into
+    // per-query scratch buffers). See open().
     std::unique_ptr<class LeafExtentCache> leaf_cache_;
-    /// Independent W-TinyLFU cache for PLANE row blocks (routing tier):
-    /// leaf-aligned, ~10x denser per byte than leaf extents at b1g — hot
-    /// leaves' routing rows stay resident under skewed traffic without
-    /// competing with the leaf-extent budget. Keyed by the plane extent's
-    /// page ids (disjoint from leaf extent pages).
-    std::unique_ptr<class LeafExtentCache> plane_cache_;
-
+    /// Build-internal buffered writer handle (writable open only: the
+    /// build's plane tail). Never used for reads.
     PageFile file_;
     Superblock superblock_;
     TreeManifest manifest_;
@@ -554,7 +626,7 @@ private:
     // v2 layouts: per-leaf plane-suffix offset, cached from the leaf
     // headers at open (the same pass that reads counts) — the sweep then
     // never faults a leaf header.
-    std::vector<uint32_t> leaf_plane_offset_;
+    mutable std::vector<uint32_t> leaf_plane_offset_;
     // Single per-family coder: owns the quantizer objects + all
     // family-specific leaf layout / scan / mutation logic.
     std::unique_ptr<LeafCoder> coder_;
@@ -565,15 +637,15 @@ private:
     // are leaf_id indexes into this table.
     std::vector<LeafTableEntry> leaf_table_;
 
-    // Root node (parsed from mmap at open time; points into mmap_base_).
+    // Root node (parsed at open; points into nodes_buf_).
     const TreeNodeHeader* root_header_ = nullptr;
     // Flat array of root child centroids (FP16, k_root × dim).
-    // Points into mmap_base_ at the root node's child entries.
+    // Points into nodes_buf_ at the root node's child entries.
     struct RootChild {
         PageId page;
         uint64_t pages;
         uint16_t is_leaf;
-        const float16_t* centroid;  // points into mmap
+        const float16_t* centroid;  // points into the resident nodes block
     };
     std::vector<RootChild> root_children_;
 
@@ -584,23 +656,48 @@ private:
     std::vector<float> pca_root_centroids_; // k_root × pca_dims (root centroids in PCA space)
     // For depth=2: leaf centroids in PCA space, stored per level-1 child.
     // Flat array: all leaves' PCA centroids, indexed by leaf order.
-    // The search accesses them via the mmap'd level-1 node structure.
+    // expand_probe_ reads the level-1 nodes from the resident block.
     std::vector<float> pca_leaf_centroids_; // n_leaves_total × pca_dims
     std::vector<uint64_t> pca_leaf_base_;  // per root child: starting global leaf ID
 
-    /// Parse the root node from the mmap.
-    void load_root_from_mmap();
+    /// Parse the root node from the resident block.
+    void load_root_();
 
-    /// Resolve a leaf extent pointer for the search path. With the cache
-    /// off: plain mmap pointer, `handle` left null. With it on: pin the
-    /// extent (hit/miss counted into search_stats_), caller must unpin via
-    /// release_leaf_pins once the scan (and any leaf_ptr uses) are done.
-    const uint8_t* pin_leaf_(PageId page, uint32_t pages,
-                             LeafExtentCache::Handle& handle,
+    /// Base pointer of the internal-node extent starting at `page`
+    /// (resident). Throws CorruptIndex for a page that is not a node.
+    const uint8_t* node_ptr_(PageId page) const;
+
+    /// One direct read of [page, page+pages) into a fresh pooled buffer
+    /// (page-aligned, whole pages). The caller owns the returned pin.
+    io::Buf read_pages_(PageId page, uint32_t pages) const;
+    /// Submit + reap one group of requests on the calling thread (engine
+    /// QD applies). Every dst must stay alive until return.
+    void read_group_(const std::vector<io::ReadReq>& reqs) const;
+    /// Large groups of small requests (routing nodes, leaf header pages):
+    /// contiguous slices of the offset-ordered list on pool workers, so the
+    /// device sees page-ordered streams from every thread.
+    void read_group_parallel_(std::vector<io::ReadReq>& reqs) const;
+    /// Fill one leaf extent into `buf` (allocated here) by direct read.
+    void read_leaf_into_(PageId page, uint32_t pages, io::Buf& buf) const;
+
+    /// Resolve a leaf extent for the search path into `pin`: with the
+    /// cache on, pin the extent (hit/miss counted into search_stats_; a
+    /// refused fill falls through to a scratch read); with it off, one
+    /// direct read into a scratch buffer. Returns the extent base, valid
+    /// until release_leaf_pins_ drops the pin.
+    const uint8_t* pin_leaf_(PageId page, uint32_t pages, LeafPin& pin,
                              bool* was_hit = nullptr) const;
 
     /// Release every pin taken by one search() call (QueryGuard exit path).
-    void release_leaf_pins_(std::vector<LeafExtentCache::Handle>& pins) const;
+    void release_leaf_pins_(std::vector<LeafPin>& pins) const;
+
+    /// Resident-node loading at open: root first, then every internal
+    /// child extent, breadth-first (pages 0/1 of the file are the
+    /// superblock copies, already in memory).
+    void load_resident_nodes_();
+    /// Leaf header pages (count + plane_offset per leaf): one coalesced
+    /// read group, kept for the index's lifetime.
+    void load_leaf_headers_() const;
 
     // --- Shared route/scan/finalize decomposition (search + search_batch) ---
 
@@ -679,93 +776,21 @@ private:
                          ScanSetup& scan_setup,
                          std::vector<Candidate>& results) const;
 
-    /// Close mmap + fd.
+    /// Release the engine (every Buf must already be gone).
     void close();
 
     /// Brute-force PQ-decode fallback for extreme low selectivity (<1%).
-    /// Walks ALL leaves, checks summaries, scans filter columns for exact
-    /// matches, PQ-decodes matching vectors, computes exact FP32 distance.
-    /// Returns top-k by exact distance.
+    /// Walks ALL leaves (one coalesced direct read run at a time), checks
+    /// summaries, scans filter columns for exact matches, PQ-decodes
+    /// matching vectors, computes exact FP32 distance. Returns top-k by
+    /// exact distance. `payload_locs`: broken pending segmented storage /
+    /// ABI v2 (null pointers).
     std::vector<Candidate> search_brute_force_filtered(
         const float* query, uint32_t k, const SearchConfig& config,
         const std::vector<uint32_t>& pred_col_indices,
         const std::vector<uint32_t>& geo_lng_col_indices = {},
         std::vector<std::pair<const uint8_t*, uint32_t>>* payload_locs
             = nullptr) const;
-
-    // --- Mutable-state private helpers ---
-
-    /// Route a single vector to its nearest leaf_id. Uses the same PCA/FP16
-    /// routing as search, but n_probe=1 at every level (greedy descent).
-    /// For depth=1: root → leaf directly. For depth≥2: root → L1 → leaf.
-    /// Returns the leaf_id (index into leaf_table_).
-    uint32_t route_to_leaf_id_(const float* query) const;
-
-    /// Route a vector to its nearest leaf_id for depth=2 PCA trees.
-    /// Separated because it uses pca_leaf_centroids_ directly.
-    uint32_t route_to_leaf_id_depth2_pca_(const float* query,
-                                           const float* query_pca) const;
-
-    /// Read a leaf extent into a buffer. Returns the buffer (sized to pages).
-    std::vector<uint8_t> read_leaf_(uint32_t leaf_id) const;
-
-    /// Write a leaf buffer back to the file, updating the leaf table entry.
-    /// If new_pages differs from the current entry, allocates a new extent
-    /// and frees the old one.
-    void write_leaf_(uint32_t leaf_id, std::vector<uint8_t>& buf,
-                     uint32_t new_pages, PageAllocator& alloc);
-
-    /// Remap the read-only mmap after a mutation commit. Search uses the mmap;
-    /// after writes through file_, the mmap is stale until remapped.
-    void remap_();
-
-    /// Flush the leaf table blob + superblock commit. Called after any
-    /// mutation that changes leaf_table_ or n_pages.
-    void commit_mutable_(PageAllocator& alloc);
-
-    /// Split a leaf that exceeds 2×leaf_capacity into two leaves via k-means
-    /// (K=2) on PQ codes. Writes two new leaf extents, decodes medoid
-    /// centroids → FP16 for the parent node, updates the parent node's child
-    /// list (adds a sibling), grows the leaf table by one entry, frees the
-    /// old leaf extent. Returns the new leaf_id of the sibling.
-    /// Caller must commit_mutable_ after all splits.
-    uint32_t split_leaf_(uint32_t leaf_id, PageAllocator& alloc);
-
-    /// Update the parent node of a leaf to add a new child entry (the sibling
-    /// from a split). For depth=1, the parent is the root node. For depth≥2,
-    /// the parent is the L2 internal node containing the leaf. Reads the
-    /// parent from disk, appends the child entry, grows the extent if needed,
-    /// writes back. Returns the new (page, pages) of the parent.
-    void add_child_to_parent_(uint32_t leaf_id, uint32_t new_leaf_id,
-                               const std::vector<float16_t>& cent0_fp16,
-                               const std::vector<float16_t>& cent1_fp16,
-                               uint32_t new_leaf_pages,
-                               PageAllocator& alloc);
-
-    /// Widen every ancestor's child-entry summary along the root→leaf path
-    /// with the insert delta `add` (min/max widen + bloom OR, in-place).
-    /// Walks via the FILE (splits earlier in the same insert_batch may have
-    /// relocated nodes). Called per touched leaf after the eager leaf
-    /// summary merge — keeps ancestor pruning structures as fresh as the
-    /// leaf ones (format v2 freshness contract).
-    void widen_ancestor_summaries_(uint32_t leaf_id,
-                                    const std::vector<uint8_t>& add);
-
-    /// Update one child entry in an internal node (used when a child node
-    /// relocates during split). Reads the node at node_page, updates the
-    /// child_page/child_pages of the given slot, writes back.
-    void update_internal_child_(PageId node_page, uint32_t node_pages,
-                                 uint32_t slot,
-                                 PageId new_child_page,
-                                 uint32_t new_child_pages,
-                                 PageAllocator& alloc);
-
-    /// Rebuild pca_leaf_centroids_ and pca_leaf_base_ from the current on-disk
-    /// tree structure. Called by remap_() after every structural change
-    /// (insert, delete, split). Derives PCA centroids by projecting the inline
-    /// FP16 leaf centroids through pca_proj_, so new leaves from splits get
-    /// correct routing centroids without rewriting the PCA blob on disk.
-    void rebuild_pca_leaf_centroids_();
 };
 
 }  // namespace sextant::tree

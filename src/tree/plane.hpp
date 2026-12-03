@@ -170,8 +170,12 @@ private:
 class PlaneIndex {
 public:
     /// Parse a plane blob already read from the extent. Returns nullptr
-    /// on magic/version mismatch (caller treats as corrupt).
-    static std::unique_ptr<PlaneIndex> parse(const uint8_t* data, size_t len);
+    /// on magic/version mismatch (caller treats as corrupt). Only the header
+    /// region (header_bytes()) must be in `data` for searching: per-leaf
+    /// blocks are read by the index through the access layer and passed to
+    /// scan_leaf_max_u8_at(). The header is copied; `data` may go away.
+    static std::unique_ptr<PlaneIndex> parse(const uint8_t* data, size_t len,
+                                             bool require_blocks = true);
 
     const PlaneMeta& meta() const { return meta_; }
 
@@ -248,7 +252,21 @@ public:
     /// block offset into a FILE offset must add this to the extent's page
     /// base (the plane cache does exactly that).
     uint64_t blocks_offset_in_blob() const {
-        return static_cast<uint64_t>(blocks_ - blob_);
+        return blocks_off_;
+    }
+
+    /// Byte length of the header region (header + basis + mean + codebook):
+    /// everything before the blocks/alpha regions. The index reads only
+    /// these pages at open; PlaneIndex OWNS that copy.
+    uint64_t header_bytes() const { return static_cast<uint64_t>(header_.size()); }
+    /// v1 (blob) u4lm_pv: byte offset of the per-member fp16 alpha region
+    /// within the blob (leaf-aligned by member count; 0 for other layouts).
+    uint64_t alpha_offset_in_blob() const { return alpha_off_; }
+    /// Cumulative member count before leaf `leaf_id` (alpha addressing).
+    uint64_t members_before(uint32_t leaf_id) const {
+        uint64_t n = 0;
+        for (uint32_t l = 0; l < leaf_id && l < leaf_cnt_.size(); ++l) n += leaf_cnt_[l];
+        return n;
     }
 
     /// Diagnostics: block byte offset of a leaf (fsck cross-check).
@@ -262,8 +280,13 @@ public:
 
 private:
     PlaneMeta meta_{};
-    const uint8_t* blob_ = nullptr;    // parse() input (offset base)
-    const uint8_t* blocks_ = nullptr;  // into blob
+    // Owned copy of the header region (see parse): basis/mean/codebook point
+    // into it, so the caller's read buffer can be released after parse().
+    std::vector<uint8_t> header_;
+    const uint8_t* blocks_ = nullptr;  // into the caller's blob (diagnostics
+                                       // with a fully resident blob only)
+    uint64_t blocks_off_ = 0;          // blocks region offset within the blob
+    uint64_t alpha_off_ = 0;           // v1 pv alpha region offset in the blob
     const uint16_t* alpha_ = nullptr;  // u4lm_pv: per real member, leaf-aligned
     const float* basis_t_ = nullptr;
     const float* mean_ = nullptr;
@@ -278,6 +301,11 @@ private:
 };
 
 /// Parse just the header (fsck sizing checks). Returns false on mismatch.
+/// From the FIRST PAGE of a plane extent: the byte length of the header
+/// region (header + basis + mean + codebook — everything before blocks /
+/// alpha), rounded up to whole pages. False on magic/version mismatch.
+/// Lets the index read exactly the resident part through the access layer.
+bool plane_header_pages(const uint8_t* page0, uint32_t& pages_out);
 bool parse_plane_header(const uint8_t* data, size_t len, PlaneMeta* meta,
                         uint64_t* blocks_bytes = nullptr,
                         uint64_t* codebook_bytes = nullptr,

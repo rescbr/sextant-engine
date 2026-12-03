@@ -20,6 +20,17 @@
 
 namespace sextant {
 
+/// Per-dimension histogram of ORIGINAL values (gate-0c): `bins` uniform
+/// bins over [edges[2d], edges[2d+1]] per dimension, `counts[d*bins + i]`
+/// values in bin i of dim d. A global scalar quantizer is separable per
+/// dimension, so its fit needs only these marginals — not the vectors.
+struct MarginalHistogram {
+    uint32_t dim = 0;
+    uint32_t bins = 0;
+    const float* edges = nullptr;      // dim × {lo, hi}
+    const uint64_t* counts = nullptr;  // dim × bins
+};
+
 class ScalarLloydMaxQuantizer {
 public:
     ScalarLloydMaxQuantizer(MetricKind metric, Dim dim, uint8_t bits = 4);
@@ -53,6 +64,19 @@ public:
     /// (lo_d, step_d, f) so encode/decode/rerank are self-consistent.
     void train_shape(const float* samples, uint64_t n,
                      uint32_t n_restarts = 10, uint32_t lloyd_iters = 30);
+
+    /// Gate-0c: the same fits from per-dimension HISTOGRAMS of the values
+    /// (piecewise-uniform density: a bin straddling a level boundary is
+    /// split proportionally, so the fit does not degrade at coarse bins).
+    /// train_from_histogram == train(), train_shape_from_histogram ==
+    /// train_shape(); same seeds, restarts and iteration counts.
+    void train_from_histogram(const MarginalHistogram& h,
+                             uint32_t n_restarts = 10,
+                             uint32_t lloyd_iters = 30);
+    void train_shape_from_histogram(const MarginalHistogram& h,
+                                   uint32_t n_restarts = 10,
+                                   uint32_t lloyd_iters = 30);
+
 
     /// Shared-shape companding: level_d[k] = lo_d + step_d·f[k] with a single
     /// monotone f shared across dims. Train = Lloyd-Max, then an alternating
@@ -96,6 +120,8 @@ public:
     uint8_t bits() const { return bits_; }
 
     const float* levels() const { return levels_.data(); }
+    /// Decision boundaries between consecutive levels, dim × (K-1) floats.
+    const float* bounds() const { return bounds_.data(); }
 
     /// True when trained via train_uniform (equidistant levels). Serialized
     /// with the quantizer so the scan can pick the arithmetic kernel.
@@ -148,6 +174,10 @@ private:
 
     /// Recompute bounds_ from levels_.
     void compute_bounds_();
+
+    /// Shared-shape stages 2–3 of train_shape (LS factorization of the
+    /// current levels_ table, then rebuild levels_/steps_/fu8_ from it).
+    void factorize_shape_();
 };
 
 }  // namespace sextant

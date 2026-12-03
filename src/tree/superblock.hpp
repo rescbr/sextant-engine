@@ -102,6 +102,10 @@ public:
     /// Throws if the magic doesn't match on either copy.
     void load(const PageFile& file);
 
+    /// Same selection over two copies already read into memory (the direct
+    /// I/O path reads pages 0 and 1 through the access layer).
+    void load_from_copies(const SuperblockDisk& active, const SuperblockDisk& shadow);
+
     /// Write the superblock to the shadow page, fdatasync, then overwrite the
     /// active page. This is the atomic commit: a crash leaves either the old
     /// or the new superblock, never a torn write.

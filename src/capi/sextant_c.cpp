@@ -371,7 +371,7 @@ int32_t sextant_index_uuid(const void* index, char* out, size_t out_len) {
 
 uint64_t sextant_index_live_count(void* index) {
     auto* idx = reinterpret_cast<sextant::tree::IVFTreeIndex*>(index);
-    return idx ? idx->live_count() : 0;
+    return idx ? idx->n_vectors() : 0;
 }
 
 sextant_search_opts sextant_default_search_opts(void) {
@@ -469,6 +469,7 @@ int32_t sextant_search2(void* index, const float* query,
                                              cfg.predicates, err, err_len))
                 return rc;
         }
+        // broken pending segmented storage / ABI v2: locations are NULL
         std::vector<std::pair<const uint8_t*, uint32_t>> locs;
         std::vector<std::pair<const uint8_t*, uint32_t>>* locs_ptr =
             (out_leaf_ptrs && out_slots) ? &locs : nullptr;

@@ -3,16 +3,16 @@
 /// @file leaf_extent_cache.hpp
 /// Engine-owned leaf-extent cache for the IVF tree search path.
 ///
-/// Why: tree search reads leaf extents through a read-only mmap, so warm
-/// behavior free-rides the OS page cache — not a reportable warm layer under
-/// docs/BENCHMARK_RULES.md (the engine's own explicitly-budgeted cache is the
-/// only legitimate data cache). This cache gives the tree path that layer:
-/// keyed by leaf start page, value = the whole contiguous extent (variable
-/// size — the graph path's fixed-block BlockCache does not fit), filled by
-/// pread on miss.
+/// Why: program I/O never enters the page cache or the ZFS ARC (every
+/// tree read is O_DIRECT through sextant::io), so the engine's own
+/// explicitly-budgeted cache is the ONLY warm layer (docs/
+/// BENCHMARK_RULES.md). This cache is that layer for leaf extents: keyed
+/// by leaf start page, value = the whole contiguous extent (variable
+/// size), filled on miss by ONE direct read through the access layer
+/// (`LeafFiller`, implemented by the index).
 ///
 /// Policy: W-TinyLFU (window + SLRU probation/protected with CountMinSketch
-/// admission), reusing src/storage/frequency_sketch.hpp. The window is a
+/// admission), reusing tree/frequency_sketch.hpp. The window is a
 /// fixed 1% of capacity (Caffeine's default; the BlockCache hill-climber was
 /// deliberately NOT ported — v1 keeps the machinery small, and the adaptive
 /// window can be layered on later if hit-rate data justifies it). Admission
@@ -31,14 +31,13 @@
 ///   - Misses pread OUTSIDE the shard lock (misses are serialized per shard
 ///     otherwise); insertion re-takes the lock and resolves the (rare)
 ///     duplicate-insert race in favor of the incumbent.
-///   - An entry rejected by TinyLFU admission is still returned to the caller
-///     as a transient (uncached) buffer — pin() must return data regardless;
-///     it is freed on unpin.
+///   - An entry refused by admission (before any fill) makes pin() return
+///     nullptr: the caller then serves the access from its own scratch
+///     buffer (one direct read). Nothing here is ever a mapping.
 ///
-/// Invalidation: invalidate_all() drops every entry (used by
-/// IVFTreeIndex::remap_() — mutations may relocate leaves). Entries pinned
-/// at invalidation time keep their readers' view consistent and are freed on
-/// last unpin.
+/// Invalidation: invalidate_all() drops every entry (tests; the index no
+/// longer mutates). Entries pinned at invalidation time keep their readers'
+/// view consistent and are freed on last unpin.
 
 #include <sextant/sync.hpp>
 #include "tree/page_file.hpp"
@@ -54,6 +53,16 @@ class FrequencySketch;
 }
 
 namespace sextant::tree {
+
+/// How the cache obtains bytes: one direct read of [off, off+bytes) into
+/// `dst` (plain heap memory; the index bounces through an aligned pool
+/// buffer). Throws on I/O error.
+class LeafFiller {
+public:
+    virtual ~LeafFiller() = default;
+    virtual void fill_leaf(uint64_t off_bytes, uint32_t bytes, uint8_t* dst) = 0;
+};
+
 
 class LeafExtentCache {
 public:
@@ -73,12 +82,12 @@ public:
     };
 
     /// `capacity_bytes` is the total DRAM budget for extent copies across all
-    /// shards. `fd` is the (open) index file to pread misses from.
+    /// shards. `filler` reads misses (owned by the caller; must outlive).
     /// `window_pct` = W-TinyLFU window as a percentage of shard capacity
     /// (Caffeine default 1). Larger windows favor recency over frequency —
     /// the sweep knob for scan-heavy vs skewed query streams.
-    LeafExtentCache(uint64_t capacity_bytes, uint32_t num_shards, int fd,
-                    uint32_t window_pct = 1);
+    LeafExtentCache(uint64_t capacity_bytes, uint32_t num_shards,
+                    LeafFiller& filler, uint32_t window_pct = 1);
     ~LeafExtentCache();
 
     LeafExtentCache(const LeafExtentCache&) = delete;
@@ -89,30 +98,22 @@ public:
     /// known. Optional — the sketch self-configures to a small default.
     void set_expected_entries(uint32_t n);
 
-    /// True if `page` is currently cached (no refcount taken). Used by the
-    /// search path to decide whether fadvise(WILLNEED) is worth issuing.
+    /// True if `page` is currently cached (no refcount taken).
     bool contains(PageId page);
 
     /// Pin the extent at `page` (`pages` consecutive 4KB pages). Returns a
-    /// pointer to the extent copy and fills `h`. On miss the extent is pread
-    /// from fd_. Optional out-params report the outcome for per-window
-    /// search accounting (SearchStats::on_cache_op).
-    ///
-    /// `fallback`: pointer handed back INSTEAD of a private copy when the
-    /// cache refuses the extent (oversized, admission-rejected, or lost an
-    /// insert race) — the caller serves that access from its own mapping
-    /// and `h` stays null. Without this, every refused fill becomes a
-    /// private transient buffer alive until unpin, and at partial residency
-    /// under concurrency the transients sum to the batch working set ON TOP
-    /// of the cache budget (measured OOM: anon-rss 4.18GB with cache=2GB,
-    /// 8 x 230MB/query, 2026-09-08). Refused extents stream through the
-    /// kernel page cache — reclaimable file pages, not anon.
+    /// pointer to the extent copy and fills `h` (cache entry, caller must
+    /// unpin). On miss the extent is filled through the LeafFiller.
+    /// Optional out-params report the outcome for per-window search
+    /// accounting (SearchStats::on_cache_op). Returns nullptr — `h` left
+    /// null — when admission refuses the fill BEFORE reading: the caller
+    /// serves that access from its own scratch buffer (one direct read).
+    /// `aliases`: further leaf start pages covered by this (run) fill.
     const uint8_t* pin(PageId page, uint32_t pages, Handle& h,
-                       const uint8_t* fallback = nullptr,
-                       bool* was_hit = nullptr,
-                       uint64_t* filled_bytes = nullptr,
-                       const PageId* aliases = nullptr,
-                       uint32_t n_aliases = 0);
+                        bool* was_hit = nullptr,
+                        uint64_t* filled_bytes = nullptr,
+                        const PageId* aliases = nullptr,
+                        uint32_t n_aliases = 0);
 
     /// Release a pin. Last unpin of an evicted/transient entry frees it.
     void unpin(Handle& h);
@@ -141,7 +142,7 @@ private:
     void hit_locked(Shard& s, Entry* e, PageId page);
     /// Erase every key of `e` from the shard map; caller holds the lock.
     static void erase_keys(Shard& s, Entry* e);
-    Entry* new_entry(Shard& s, PageId page, uint32_t pages);  // buf + pread
+    Entry* new_entry(Shard& s, PageId page, uint32_t pages);  // buf + fill
     static void maybe_delete(Entry* e);
     static void maybe_delete_locked(Entry* e);  // caller holds owner mu
     /// Retire + free a fill that was never exposed to a caller (lost an
@@ -151,7 +152,7 @@ private:
     static void drop_entry(Entry* e);           // retire + maybe deferred free
 
     uint64_t capacity_bytes_;
-    int fd_;
+    LeafFiller& filler_;
     std::unique_ptr<FrequencySketch[]> sketches_;  // one per shard
     std::vector<std::unique_ptr<Shard>> shards_;
 

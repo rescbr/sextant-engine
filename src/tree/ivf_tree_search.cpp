@@ -31,14 +31,15 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <fcntl.h>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
 #include <sys/stat.h>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <mutex>
 #include <numeric>
-#include <sys/mman.h>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -46,6 +47,10 @@
 
 
 namespace sextant::tree {
+
+namespace {
+inline const uint8_t* u8(const std::byte* p) { return reinterpret_cast<const uint8_t*>(p); }
+}  // namespace
 
 // ===========================================================================
 // Search
@@ -67,9 +72,9 @@ uint32_t resolve_expand_min_refs(int32_t cfg) {
 
 /// A max-heap entry for the FastScan candidate selection. Carries enough
 /// state to decode the candidate's PQ code back to FP32 for reranking:
-/// `leaf_ptr` (the mmap base of the leaf extent) and `local_idx` (the
-/// vector's index within that leaf). `pq_dist` is the PQ-approximate
-/// uint32 ADC distance used to order the heap during the scan.
+/// `leaf_ptr` (the leaf extent base, valid while the search holds its
+/// pin) and `local_idx` (the vector's index within that leaf). `pq_dist`
+/// is the PQ-approximate uint32 ADC distance used to order the heap.
 /// Scan-heap entry: the minimum state needed to maintain the top-W max-heap
 /// — 12 bytes vs the previous 32. Sifting moves 2.7x less data, which the
 /// pq4 profiles showed as 16% of scan CPU (weak ranking -> many replaces).
@@ -80,12 +85,83 @@ uint32_t resolve_expand_min_refs(int32_t cfg) {
 struct HeapEntryFull {
     uint32_t pq_dist;
     int64_t  row_id;
-    const uint8_t* leaf_ptr;   // scan/rerank pointer (mmap or cache buffer)
-    const uint8_t* mmap_ptr;   // always the mmap base of the extent — for
-                               // pointers that outlive the search (payload
-                               // locs): cache pins are released at exit
+    const uint8_t* leaf_ptr;   // scan/rerank pointer into a pinned buffer
     uint32_t local_idx;        // vector index within the leaf
 };
+
+/// Result candidate carrying its payload location (was local to search()).
+struct ResultWithLoc {
+    Candidate cand;
+    const uint8_t* leaf_ptr;
+    uint32_t local_idx;
+};
+
+/// Harvest-pool entry for the paths whose leaf buffers die right after
+/// the (query, leaf) scan (direct-read sweep, no leaf cache): everything
+/// finalize needs from the leaf — row_id, coder-rerank distance, predicate
+/// verdict — is resolved at harvest time, right after the scan.
+struct PoolEntry {
+    uint32_t pq_dist;
+    uint32_t leaf_slot;
+    uint32_t local_idx;
+    int64_t row_id;
+    float dist;        // exact distance when reranked, else unused
+    bool reranked;     // coder rerank computed at harvest time
+    bool pred_ok;      // harvest-time predicate verdict (true when no
+                       // predicates)
+};
+
+/// Total order on pool entries — IDENTICAL to the scan heap's
+/// (pq_dist, leaf_slot, local_idx) order. The pool is a W-bounded max-
+/// heap under this order, and its input stream contains every entry of
+/// the partial's FINAL heap (an entry in the final heap was never
+/// evicted, so it was present at the end of its own leaf's scan, i.e.
+/// harvested). Since fewer than W entries beat any final entry among
+/// ALL pushes, fewer beat it among the pool's (smaller) input — so the
+/// W-best pool provably contains every final entry. The pool size is
+/// exactly bounded (<= W per query per partial): no cap heuristics, no
+/// overflow fallback path.
+inline bool pool_entry_less(const PoolEntry& a, const PoolEntry& b) {
+    if (a.pq_dist != b.pq_dist) return a.pq_dist < b.pq_dist;
+    if (a.leaf_slot != b.leaf_slot) return a.leaf_slot < b.leaf_slot;
+    return a.local_idx < b.local_idx;
+}
+inline bool pool_entry_is_sentinel(const PoolEntry& e) {
+    return e.pq_dist == 0xFFFFFFFFu;
+}
+inline void pool_init(std::vector<PoolEntry>& p, uint32_t w) {
+    p.clear();
+    p.assign(w, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, -1, 0.0f, false,
+                 false});
+}
+/// Would a scan-heap entry displace the pool's worst slot? (Cheap
+/// pq-dist-first compare; called per harvested candidate.)
+inline bool pool_should_replace(const std::vector<PoolEntry>& p,
+                                uint32_t pq_dist, uint32_t leaf_slot,
+                                uint32_t local_idx) {
+    const PoolEntry& f = p.front();
+    if (pq_dist != f.pq_dist) return pq_dist < f.pq_dist;
+    if (leaf_slot != f.leaf_slot) return leaf_slot < f.leaf_slot;
+    return local_idx < f.local_idx;
+}
+/// Sift-down replacement of the pool's worst slot.
+inline void pool_replace(std::vector<PoolEntry>& p, PoolEntry pe) {
+    p[0] = pe;
+    uint32_t pos = 0;
+    const uint32_t n = static_cast<uint32_t>(p.size());
+    while (true) {
+        const uint32_t left = 2 * pos + 1;
+        const uint32_t right = 2 * pos + 2;
+        uint32_t largest = pos;
+        if (left < n && pool_entry_less(p[largest], p[left]))
+            largest = left;
+        if (right < n && pool_entry_less(p[largest], p[right]))
+            largest = right;
+        if (largest == pos) break;
+        std::swap(p[pos], p[largest]);
+        pos = largest;
+    }
+}
 
 }  // namespace
 // ===========================================================================
@@ -104,21 +180,113 @@ struct HeapEntryFull {
 // ===========================================================================
 namespace {
 
-/// Result candidate carrying its payload location (was local to search()).
-struct ResultWithLoc {
-    Candidate cand;
-    const uint8_t* leaf_ptr;
-    uint32_t local_idx;
-};
+/// Dedup by row_id (closure may replicate vectors across leaves → same
+/// row_id appears with different distances → keep the min), adaptive
+/// shortlist cut, top-k, distance sort. Shared tail of every per-query
+/// finalize variant.
+void cut_topk_results_(std::vector<Candidate>& results, uint32_t k,
+                       const SearchConfig& config) {
+    // Dedup by row_id first (closure replication can store a row in
+    // several leaves; keep the min-dist copy).
+    std::sort(results.begin(), results.end(),
+              [](const Candidate& a, const Candidate& b) {
+                  if (a.row_id != b.row_id) return a.row_id < b.row_id;
+                  return a.dist < b.dist;
+              });
+    auto last = std::unique(results.begin(), results.end(),
+                            [](const Candidate& a, const Candidate& b) {
+                                return a.row_id == b.row_id;
+                            });
+    results.erase(last, results.end());
+    // TOTAL order (dist, row_id DESC) from here on: scan distances are
+    // integer LUT sums, so top-k boundaries routinely fall inside large
+    // exact-tie sets. nth_element/std::sort with a dist-only comparator
+    // are unstable — tie membership and order then depend on the input
+    // order, which DIFFERS between search() (route-order scan) and the
+    // search_batch sweep (page-order scan). Ties break toward HIGHER
+    // row_id: equally deterministic, and freshly inserted rows
+    // (monotonically growing ids) stay searchable among pq-dist ties.
+    const auto total_less = [](const Candidate& a, const Candidate& b) {
+        if (a.dist != b.dist) return a.dist < b.dist;
+        return a.row_id > b.row_id;
+    };
+    // Adaptive shortlist cut: keep up to W (not just k) and truncate at
+    // the first distance gap past k. Clustered queries cut at ~k, noisy
+    // queries keep the deep list. Off (0) or without rerank: plain top-k.
+    size_t keep = k;
+    if (config.adaptive_w_gap > 0 && config.rerank &&
+        results.size() > k) {
+        std::sort(results.begin(), results.end(), total_less);
+        const float dk = results[k - 1].dist;
+        const float g = (dk - results[0].dist) / static_cast<float>(k - 1);
+        const float scale = std::max(g, 1e-12f);
+        keep = results.size();
+        for (size_t w = k; w < results.size(); ++w) {
+            if (results[w].dist - dk > config.adaptive_w_gap * scale) {
+                keep = w;
+                break;
+            }
+        }
+    }
+    if (results.size() > keep) {
+        std::nth_element(results.begin(), results.begin() + keep,
+                         results.end(), total_less);
+        results.resize(keep);
+    }
+    std::sort(results.begin(), results.end(), total_less);
+}
 
-}  // namespace (anon, re-opened below)
-
-void set_scan_i8_override(int v) { scan_detail::set_override(v); }
-
-namespace {
-
+/// Pool-based finalize for the harvest paths: look up each merged-heap
+/// survivor's row_id (and, when the coder rerank ran eagerly at harvest,
+/// its exact distance) in the query's pool. exact_rerank_base reranks
+/// lazily here through the row_id — no leaf pointer needed.
+void finalize_pool_query_(const float* query, uint32_t k,
+                          MetricKind metric, uint32_t dim,
+                          const SearchConfig& config,
+                          std::vector<PoolEntry>& pool,
+                          const std::vector<HeapEntry>& heap,
+                          std::vector<Candidate>& results) {
+    std::sort(pool.begin(), pool.end(),
+              [](const PoolEntry& a, const PoolEntry& b) {
+                  if (a.leaf_slot != b.leaf_slot)
+                      return a.leaf_slot < b.leaf_slot;
+                  return a.local_idx < b.local_idx;
+              });
+    results.clear();
+    results.reserve(heap.size());
+    for (const auto& e : heap) {
+        const auto it = std::lower_bound(
+            pool.begin(), pool.end(), e,
+            [](const PoolEntry& p, const HeapEntry& h) {
+                if (p.leaf_slot != h.leaf_slot)
+                    return p.leaf_slot < h.leaf_slot;
+                return p.local_idx < h.local_idx;
+            });
+        if (it == pool.end() || it->leaf_slot != e.leaf_slot ||
+            it->local_idx != e.local_idx) {
+            continue;  // defensive: containment is proven, this is unreachable
+        }
+        if (!it->pred_ok) continue;  // harvest-time predicate verdict
+        float dist;
+        if (it->reranked) {
+            dist = it->dist;
+        } else if (config.rerank && config.exact_rerank_base) {
+            const float* v = config.exact_rerank_base +
+                             static_cast<size_t>(it->row_id) * dim;
+            dist = (metric == MetricKind::InnerProduct)
+                       ? -simd::dot_f32(query, v, dim)
+                       : simd::l2sq_f32(query, v, dim);
+        } else {
+            dist = static_cast<float>(e.pq_dist);
+        }
+        results.push_back({it->row_id, dist});
+    }
+    cut_topk_results_(results, k, config);
+}
 
 }  // namespace
+
+void set_scan_i8_override(int v) { scan_detail::set_override(v); }
 
 struct SearchScratch {
     // query prep
@@ -158,8 +326,12 @@ struct SearchScratch {
     // LeafExtentCache pins: every pin taken during the query lives here
     // until QueryGuard exit (scan + materialization + rerank share the
     // buffers; unpinning mid-query would force refills).
-    std::vector<LeafExtentCache::Handle> pins;
-    std::vector<std::vector<LeafExtentCache::Handle>> worker_pins;
+    std::vector<LeafPin> pins;
+    std::vector<std::vector<LeafPin>> worker_pins;
+    // Harvest pools (direct-read paths without a leaf cache): the serial
+    // path's pool and one per scan worker.
+    std::vector<PoolEntry> pool;
+    std::vector<std::vector<PoolEntry>> worker_pools;
     // Cache-mode fill stage: candidate indices in page-sorted order + one
     // resolved pointer per candidate (shared by scan + materialization).
     std::vector<uint32_t> leaf_order;
@@ -235,8 +407,7 @@ void IVFTreeIndex::expand_probe_(const ProbeEntry& e, bool use_pca_leaves,
     const bool has_predicates = !config.predicates.empty();
     const uint32_t cesize =
         child_entry_size(manifest_.dim, manifest_.summary_size);
-    const uint8_t* node_ptr = mmap_base_ +
-        static_cast<uint64_t>(e.page) * kPageSize;
+    const uint8_t* node_ptr = node_ptr_(e.page);  // resident routing node
     const auto* nh = reinterpret_cast<const TreeNodeHeader*>(node_ptr);
     node_bytes += static_cast<uint64_t>(e.pages) * kPageSize;
     const uint8_t* p = node_ptr + sizeof(TreeNodeHeader);
@@ -635,10 +806,10 @@ IVFTreeIndex::RouteStatus IVFTreeIndex::route_query_(
         pruned.reserve(candidates.size());
         for (const auto& cand : candidates) {
             if (cand.page == kInvalidPage) continue;
-            LeafExtentCache::Handle h;
+            LeafPin pin;
             const uint8_t* leaf_ptr =
-                pin_leaf_(cand.page, static_cast<uint32_t>(cand.pages), h);
-            if (h.entry) scratch.pins.push_back(h);
+                pin_leaf_(cand.page, static_cast<uint32_t>(cand.pages), pin);
+            scratch.pins.push_back(std::move(pin));
             const uint8_t* summary = leaf_ptr + leaf_filter_offset();
             if (summary_may_match(
                     summary, manifest_.summary_size, manifest_.schema,
@@ -676,7 +847,7 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
         std::chrono::steady_clock::time_point t_route_end{};
         bool route_done = false;
         // Set once the search scratch is acquired; released on every exit.
-        std::vector<LeafExtentCache::Handle>* pins = nullptr;
+        std::vector<LeafPin>* pins = nullptr;
         ~QueryGuard() {
             if (pins) idx->release_leaf_pins_(*pins);
             const uint64_t r_ns =
@@ -755,18 +926,19 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
                 pruned.reserve(scratch.candidates.size());
                 for (const auto& cand : scratch.candidates) {
                     if (cand.page == kInvalidPage) continue;
-                    LeafExtentCache::Handle h;
+                    LeafPin pin;
                     const uint8_t* leaf_ptr =
                         pin_leaf_(cand.page,
-                                  static_cast<uint32_t>(cand.pages), h);
-                    if (h.entry) scratch.pins.push_back(h);
+                                  static_cast<uint32_t>(cand.pages), pin);
+                    scratch.pins.push_back(std::move(pin));
                     const uint8_t* summary = leaf_ptr + leaf_filter_offset();
-                    if (summary_may_match(
+                    const bool keep = summary_may_match(
                             summary, manifest_.summary_size,
                             manifest_.schema, config.predicates,
                             scratch.pred_col_indices,
-                            scratch.geo_lng_col_indices))
-                        pruned.push_back(cand);
+                            scratch.geo_lng_col_indices);
+                    if (getenv("SEXTANT_DBG_ROUTE")) std::fprintf(stderr, "[dbg solo-prune] page=%llu keep=%d pins=%zu\n", (unsigned long long)cand.page, (int)keep, scratch.pins.size());
+                    if (keep) pruned.push_back(cand);
                 }
                 scratch.candidates = std::move(pruned);
             }
@@ -809,39 +981,16 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
         for (const auto& c : candidates) visited_leaf_pages->push_back(c.page);
     }
 
-    // --- Prefetch leaf extents ---
-    // On Linux, posix_fadvise triggers async NVMe prefetch. On macOS it's
-    // a no-op (the unified buffer cache handles read-ahead for sequential
-    // mmap access). With the leaf cache on we pread each missing extent as
-    // one large sequential read anyway — prefetching the whole candidate
-    // set upfront would just fill the page cache (charged to our cgroup /
-    // polluting a budgeted host) ahead of the copies we are about to make.
-    if (!leaf_cache_) {
-        for (const auto& c : candidates) {
-#ifdef __linux__
-            ::posix_fadvise(fd_, static_cast<off_t>(c.page) * kPageSize,
-                            static_cast<off_t>(c.pages) * kPageSize,
-                            POSIX_FADV_WILLNEED);
-#else
-            (void)c;  // macOS: no-op
-#endif
-        }
-    }
-
-    // --- Leaf cache fill planning (page-sorted + contiguous runs) ---
-    // Leaf extents emitted by the build are physically contiguous (measured
-    // cohere-10m: all 2864 leaves form ONE contiguous 4.3GiB run), and probe
-    // semantics are subtree-whole — so candidates from one subtree are
-    // page-adjacent. Filling in page order lets us (a) merge adjacent
-    // extents into single preads (fewer syscalls, near-streaming I/O) via
-    // alias-keyed run entries, and (b) issue reads in offset order for the
-    // NVMe queue. Fills are NOT done upfront: an all-at-once fill stage
-    // phase-separates I/O from compute and, when query threads run similar
-    // candidate sets (zipf), phase-locks them into lockstep — measured
-    // −14% QPS at f=0.01. Instead the scan loop fills one run AHEAD of the
-    // run it scans, keeping cross-thread overlap. Results are order-
-    // independent (heap entries carry leaf_slot; ties break on it).
-    if (leaf_cache_) {
+    // --- Leaf read planning (page-sorted + contiguous runs) ---
+    // Leaf extents emitted by the build are physically contiguous, and
+    // probe semantics are subtree-whole — so candidates from one subtree
+    // are page-adjacent. Sorting by page and packing page-adjacent
+    // extents into runs (<= kLeafRunBytes) hands the access layer ONE
+    // request per run, issued in offset order: never a sub-unit device
+    // read (a 4 KB read on a 1M-recordsize ZFS dataset costs a full MiB
+    // at the device). With the leaf cache on, a run is one merged fill
+    // (alias keys) and the per-leaf pins inside the loop hit it.
+    {
         auto& ord = scratch.leaf_order;
         ord.clear();
         ord.reserve(candidates.size());
@@ -854,14 +1003,37 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
         ptrs.clear();
         ptrs.resize(candidates.size(), nullptr);
     }
-    // Run-fill helper shared by the scan loop (serial path) and the
-    // upfront stage (parallel path). Merges ONLY when every member is
-    // currently uncached — a merged fill over partially-resident members
-    // would duplicate their bytes and double-claim their keys.
+    const auto& ord = scratch.leaf_order;
+    const uint32_t n_scan = static_cast<uint32_t>(ord.size());
+    constexpr uint64_t kLeafRunBytes = 4ull << 20;  // P0: 4 MiB requests saturate
+    struct LeafRun { size_t begin, end; };         // [begin, end) into ord
+    auto plan_runs = [&](size_t p0, size_t p1) {
+        std::vector<LeafRun> runs;
+        size_t i = p0;
+        while (i < p1) {
+            size_t j = i;
+            uint64_t bytes = candidates[ord[i]].pages * kPageSize;
+            while (j + 1 < p1 &&
+                   candidates[ord[j]].page + candidates[ord[j]].pages ==
+                       candidates[ord[j + 1]].page &&
+                   bytes + candidates[ord[j + 1]].pages * kPageSize <=
+                       kLeafRunBytes) {
+                ++j;
+                bytes += candidates[ord[j]].pages * kPageSize;
+            }
+            runs.push_back({i, j + 1});
+            i = j + 1;
+        }
+        return runs;
+    };
+    // Cache mode: one merged fill per run of leaves that are ALL uncached
+    // (a merged fill over partially-resident members would duplicate their
+    // bytes and double-claim their keys). A refused fill leaves the
+    // per-leaf pins below to read into scratch buffers.
     auto fill_run = [&](size_t i, size_t j,
-                        std::vector<PageId>& alias_buf) {
+                        std::vector<PageId>& alias_buf,
+                        std::vector<LeafPin>& sink) {
         if (i == j) return;
-        const auto& ord = scratch.leaf_order;
         for (size_t k = i; k <= j; ++k) {
             if (leaf_cache_->contains(candidates[ord[k]].page)) return;
         }
@@ -871,30 +1043,14 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
         const PageId start = candidates[ord[i]].page;
         const uint32_t run_pages = static_cast<uint32_t>(
             (candidates[ord[j]].page + candidates[ord[j]].pages) - start);
-        LeafExtentCache::Handle h;
-        (void)leaf_cache_->pin(
-            start, run_pages, h,
-            mmap_base_ + static_cast<uint64_t>(start) * kPageSize,
-            nullptr, nullptr, alias_buf.data(),
+        LeafPin pin;
+        const uint8_t* p = leaf_cache_->pin(
+            start, run_pages, pin.cache, nullptr, nullptr, alias_buf.data(),
             static_cast<uint32_t>(alias_buf.size()));
-        if (h.entry) scratch.pins.push_back(h);
-    };
-    auto run_end = [&](size_t i) {
-        // End position (inclusive) of the contiguous run starting at i,
-        // capped at kMaxRunBytes.
-        constexpr uint64_t kMaxRunBytes = 2ull << 20;
-        const auto& ord = scratch.leaf_order;
-        size_t j = i;
-        uint64_t run_bytes = candidates[ord[i]].pages * kPageSize;
-        while (j + 1 < ord.size() &&
-               candidates[ord[j]].page + candidates[ord[j]].pages ==
-                   candidates[ord[j + 1]].page &&
-               run_bytes + candidates[ord[j + 1]].pages * kPageSize <=
-                   kMaxRunBytes) {
-            ++j;
-            run_bytes += candidates[ord[j]].pages * kPageSize;
+        if (p) {
+            pin.data = p;
+            sink.push_back(std::move(pin));
         }
-        return j;
     };
 
     // --- Scan leaves ---
@@ -930,18 +1086,129 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
         W = std::max(W, k * 10u);  // floor
     }
 
-    // Max-heap of (pq_dist, row_id, leaf_ptr, local_idx). The leaf_ptr /
-    // local_idx are carried so the rerank step can decode each candidate's
-    // PQ code back to FP32 without a row_id -> code lookup.
+    // Max-heap of (pq_dist, leaf_slot, local_idx). Leaf pointer + row id are
+    // resolved for the <=W survivors (materialized into HeapEntryFull, or
+    // harvested into the pool right after each leaf's scan).
     auto& sheap = scratch.heap;
     // Sentinel prefill: the bounded set must be the W smallest by
     // heap_entry_less regardless of scan order (see heap_init).
     heap_init(sheap, W);
 
+    const bool per_leaf = coder_->per_leaf_setup();
+    // Harvest mode (direct reads, no leaf cache, plain result path):
+    // leaf buffers die with their run, so everything finalize needs is
+    // harvested into a W-bounded pool at scan time (same proof as the
+    // batch sweep). The payload-loc / W-sweep variants materialize from
+    // re-pinned survivor leaves instead (rare paths).
+    const bool harvest_mode =
+        !leaf_cache_ && !feedback_active && payload_locs == nullptr && !sweep;
+    const bool eager_rerank_h = config.rerank && !config.exact_rerank_base;
+    if (harvest_mode) pool_init(scratch.pool, W);
+
+    // Harvest everything finalize needs from leaf `ci` while its buffer is
+    // valid: row_id, coder-rerank distance, predicate verdict. Entries are
+    // admitted to the W-bounded pool only if they beat its worst slot.
+    auto harvest_leaf = [&](std::vector<HeapEntry>& h, std::vector<PoolEntry>& pool,
+                            uint32_t ci, const uint8_t* leaf_ptr,
+                            ScanSetup& setup) {
+        const auto* lh = reinterpret_cast<const TreeLeafHeader*>(leaf_ptr);
+        const uint8_t* rids = leaf_ptr + coder_->geometry(lh).rowids_offset;
+        std::vector<ColumnView> cols;
+        bool cols_ready = false;
+        for (const auto& e : h) {
+            if (e.leaf_slot != ci) continue;
+            if (!pool_should_replace(pool, e.pq_dist, e.leaf_slot, e.local_idx))
+                continue;
+            PoolEntry pe;
+            pe.pq_dist = e.pq_dist;
+            pe.leaf_slot = e.leaf_slot;
+            pe.local_idx = e.local_idx;
+            pe.row_id = load_rowid(rids, e.local_idx);
+            pe.dist = 0.0f;
+            pe.reranked = false;
+            pe.pred_ok = true;
+            if (eager_rerank_h) {
+                pe.dist = coder_->rerank(query, setup, leaf_ptr, e.local_idx, nullptr);
+                pe.reranked = true;
+            }
+            if (has_predicates) {
+                if (!cols_ready) {
+                    auto layout = LeafFilterLayout::from_geometry(leaf_ptr, coder_->geometry(lh));
+                    cols = parse_filter_columns(layout.filter_base, lh->count,
+                                                manifest_.schema);
+                    cols_ready = true;
+                }
+                pe.pred_ok = eval_all_predicates(cols, manifest_.schema, e.local_idx,
+                                                 config.predicates, pred_col_indices,
+                                                 geo_lng_col_indices);
+            }
+            pool_replace(pool, std::move(pe));
+        }
+    };
+
+    // Scan leaves [p0, p1) of the page-sorted order into heap `h` with
+    // `setup`: one access-layer request per run. Cache mode pins every leaf
+    // into `sink` (alive until the caller releases); direct mode reads the
+    // run into one block, scans its leaves, harvests into `pool` and
+    // releases the block before the next run (per-query memory: one run).
+    // `ptrs` is the CALLING thread's scratch.leaf_ptrs (passed in: the
+    // thread_local `scratch` resolves to a worker's own empty instance
+    // inside the parallel scan).
+    auto scan_range = [&](size_t p0, size_t p1, std::vector<HeapEntry>& h,
+                          ScanSetup& setup, std::vector<PoolEntry>* pool,
+                          std::vector<LeafPin>& sink,
+                          std::vector<const uint8_t*>& ptrs) {
+        std::vector<PageId> alias_buf;
+        for (const LeafRun& run : plan_runs(p0, p1)) {
+            if (leaf_cache_) {
+                fill_run(run.begin, run.end - 1, alias_buf, sink);
+                for (size_t q = run.begin; q < run.end; ++q) {
+                    const uint32_t ci = ord[q];
+                    LeafPin pin;
+                    const uint8_t* leaf_ptr = pin_leaf_(
+                        candidates[ci].page, static_cast<uint32_t>(candidates[ci].pages), pin);
+                    sink.push_back(std::move(pin));
+                    ptrs[ci] = leaf_ptr;
+                    if (per_leaf) coder_->bind_leaf(setup, leaf_ptr);
+                    RawScanHeap heap{&h, W, ci};
+                    coder_->scan_leaf(setup, leaf_ptr, heap);
+                }
+                continue;
+            }
+            const PageId run_page = candidates[ord[run.begin]].page;
+            const auto& last = candidates[ord[run.end - 1]];
+            const uint32_t run_pages = static_cast<uint32_t>(last.page + last.pages - run_page);
+            io::Buf block = io_->pool().allocate(run_pages * kPageSize);
+            std::deque<io::Buf> slices;
+            std::vector<io::ReadReq> reqs;
+            for (size_t q = run.begin; q < run.end; ++q) {
+                const auto& c = candidates[ord[q]];
+                const uint32_t off = static_cast<uint32_t>((c.page - run_page) * kPageSize);
+                slices.push_back(block.slice(off, c.pages * kPageSize));
+                reqs.push_back(io::ReadReq{c.page * kPageSize, static_cast<uint32_t>(c.pages * kPageSize), &slices.back()});
+            }
+            read_group_(reqs);
+            for (size_t q = run.begin; q < run.end; ++q) {
+                const uint32_t ci = ord[q];
+                const auto& c = candidates[ci];
+                const uint8_t* leaf_ptr = u8(block.data()) + (c.page - run_page) * kPageSize;
+                ptrs[ci] = leaf_ptr;
+                if (per_leaf) coder_->bind_leaf(setup, leaf_ptr);
+                RawScanHeap heap{&h, W, ci};
+                coder_->scan_leaf(setup, leaf_ptr, heap);
+                if (pool) harvest_leaf(h, *pool, ci, leaf_ptr, setup);
+            }
+            for (auto& s : slices) s.unpin();
+            block.unpin();
+            io_->pool().quiesce();  // recycle this thread's retired blocks
+        }
+    };
+
     if (feedback_active) {
         // --- Feedback probing: incremental subtree-block scan loop ---
         // Walk root children in routing (PCA/FP16 distance) order. For each
-        // child: expand its leaves, prefetch the contiguous extent, scan
+        // child: expand its leaves, READ its extents (one direct run per
+        // contiguous group, kept pinned to the end of the query), scan
         // into the shared bounded heap, evaluate the stop rule on SCAN
         // FEEDBACK (top-k composition / kth-key improvement). `candidates`
         // is rebuilt in probe order so downstream leaf_slot addressing is
@@ -953,7 +1220,6 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
         for (const auto& rd : root_dists)
             total_pages_fb += root_children_[rd.second].pages;
         const uint32_t k_eff = std::min(k, W);
-        const bool per_leaf = coder_->per_leaf_setup();
         static std::atomic<uint32_t> fb_query_seq{0};
         const uint32_t qid = fb_query_seq.fetch_add(1) + 1;
         const bool pca_leaves_fb = (pca_dims_ > 0 && manifest_.depth == 2);
@@ -962,6 +1228,7 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
         uint32_t prev_kth = UINT32_MAX;
         std::vector<ProbeEntry> fb_blk;
         std::vector<HeapEntry> fb_ord;
+        std::vector<LeafPin> fb_pins;  // this query's block scans
         for (const auto& rd : root_dists) {
             const uint32_t c = rd.second;
             const auto& rc = root_children_[c];
@@ -990,25 +1257,14 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
                 qguard.t_route_end = std::chrono::steady_clock::now();
                 qguard.route_done = true;
             }
-            // Prefetch this block's extents before scanning it (cold-
-            // storage semantics: one fadvise per subtree, like the batch
-            // path does for its whole selection).
+            // Scan this block's extents in probe order (one pin per leaf,
+            // held to the end of the query: finalize re-reads them).
             for (uint32_t j = slot0; j < slot1; ++j) {
-#ifdef __linux__
-                ::posix_fadvise(fd_,
-                                static_cast<off_t>(fb_candidates[j].page) *
-                                    kPageSize,
-                                static_cast<off_t>(fb_candidates[j].pages) *
-                                    kPageSize,
-                                POSIX_FADV_WILLNEED);
-#endif
-            }
-            for (uint32_t j = slot0; j < slot1; ++j) {
-                LeafExtentCache::Handle h;
+                LeafPin pin;
                 const uint8_t* leaf_ptr =
                     pin_leaf_(fb_candidates[j].page,
-                              static_cast<uint32_t>(fb_candidates[j].pages), h);
-                if (h.entry) scratch.pins.push_back(h);
+                              static_cast<uint32_t>(fb_candidates[j].pages), pin);
+                fb_pins.push_back(std::move(pin));
                 if (per_leaf) coder_->bind_leaf(*scan_setup, leaf_ptr);
                 RawScanHeap heap{&sheap, W, j};
                 coder_->scan_leaf(*scan_setup, leaf_ptr, heap);
@@ -1024,7 +1280,7 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
             if (sheap.size() >= k_eff) {
                 fb_ord.assign(sheap.begin(), sheap.end());
                 std::nth_element(fb_ord.begin(), fb_ord.begin() + k_eff - 1,
-                                 fb_ord.end(), heap_entry_less);
+                                  fb_ord.end(), heap_entry_less);
                 kth = fb_ord[k_eff - 1].pq_dist;
                 for (uint32_t j = 0; j < k_eff; ++j)
                     if (fb_ord[j].leaf_slot >= slot0 &&
@@ -1036,12 +1292,7 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
                 std::string ids;
                 for (uint32_t j = 0; j < k_eff && j < fb_ord.size(); ++j) {
                     const auto& e = fb_ord[j];
-                    const LeafCandidate& lc = fb_candidates[e.leaf_slot];
-                    // The scan pins above are still held — a fresh pin would
-                    // hit, but a plain mmap read is cheaper and equivalent
-                    // for this diagnostic-only path.
-                    const uint8_t* leaf_ptr = mmap_base_ +
-                        static_cast<uint64_t>(lc.page) * kPageSize;
+                    const uint8_t* leaf_ptr = fb_pins[e.leaf_slot].data;  // pinned above
                     const auto* lh =
                         reinterpret_cast<const TreeLeafHeader*>(leaf_ptr);
                     const uint8_t* rids = leaf_ptr +
@@ -1090,104 +1341,44 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
             prev_kth = kth;
             if (stop) break;
         }
+        // The plain result path materializes from the held pins.
+        candidates = fb_candidates;
+        scratch.leaf_ptrs.assign(candidates.size(), nullptr);
+        for (size_t i = 0; i < fb_pins.size(); ++i)
+            scratch.leaf_ptrs[i] = fb_pins[i].data;
+        scratch.pins.insert(scratch.pins.end(),
+                            std::make_move_iterator(fb_pins.begin()),
+                            std::make_move_iterator(fb_pins.end()));
     } else {
     // --- Scan leaves via the family coder ---
     // Within-query leaf-parallel scan. When search_threads <= 1 (default) or
-    // fewer than 2 candidate leaves, run the original serial loop into the
-    // shared heap. When enabled, shard the candidates across T workers, each
-    // scanning into its own private heap with its own per-leaf setup state
-    // (the scalar a_d buffers and local LUTs are PER-LEAF mutable state —
-    // sharing them across workers was a data race), then merge the T heaps
-    // into `heap` keeping the top-W by pq_dist.
-    {
-        const bool per_leaf = coder_->per_leaf_setup();
+    // fewer than 2 candidate leaves, scan the page-sorted runs serially into
+    // the shared heap. When enabled, shard the sorted candidates across T
+    // workers (contiguous ranges = contiguous file ranges), each scanning
+    // into its own private heap with its own per-leaf setup state (the
+    // scalar a_d buffers and local LUTs are PER-LEAF mutable state), then
+    // merge the T heaps into `heap` keeping the top-W by pq_dist.
         const bool parallel_scan = config.search_threads > 1
             && candidates.size() >= 2;
-        // With the leaf cache, the fill stage pre-resolved every pointer
-        // (page-sorted, run-merged) into scratch.leaf_ptrs and scans follow
-        // the same sorted order (I/O already done; order only affects heap
-        // slot addressing, which is fixed per candidate either way).
-        const auto& ord = scratch.leaf_order;
-        const bool use_ord = leaf_cache_ != nullptr;
-        const uint32_t n_scan = use_ord ? static_cast<uint32_t>(ord.size())
-                                        : static_cast<uint32_t>(candidates.size());
         if (!parallel_scan) {
-            if (use_ord) {
-                // Run-pipelined cache path: fill the NEXT contiguous run
-                // (merged pread) while scanning the current one; per-leaf
-                // pins inside the loop hit the already-filled entries.
-                // Restores cross-thread I/O/compute overlap (no upfront
-                // fill stage — see fill planning comment above).
-                std::vector<PageId> alias_buf;
-                size_t next = 0;
-                size_t filled = SIZE_MAX;  // run [0, run_end] already filled
-                size_t pos = 0;
-                fill_run(0, run_end(0), alias_buf);
-                filled = 0;
-                while (pos < n_scan) {
-                    const size_t rend = run_end(pos);
-                    if (rend != filled) {
-                        // pos starts a new run (previous finished): fill
-                        // THIS run's successors ahead is handled below; we
-                        // fill the run we are about to scan only if it was
-                        // not already prefilled as a predecessor's "next".
-                        fill_run(pos, rend, alias_buf);
-                        filled = rend;
-                    }
-                    for (size_t q = pos; q <= rend; ++q) {
-                        const uint32_t ci = ord[q];
-                        LeafExtentCache::Handle h;
-                        const uint8_t* leaf_ptr =
-                            pin_leaf_(candidates[ci].page,
-                                      static_cast<uint32_t>(
-                                          candidates[ci].pages),
-                                      h);
-                        if (h.entry) scratch.pins.push_back(h);
-                        scratch.leaf_ptrs[ci] = leaf_ptr;
-                        if (per_leaf)
-                            coder_->bind_leaf(*scan_setup, leaf_ptr);
-                        RawScanHeap heap{&sheap, W, ci};
-                        coder_->scan_leaf(*scan_setup, leaf_ptr, heap);
-                    }
-                    // Prefill the next run so its read overlaps this loop's
-                    // remaining compute and other threads' scans.
-                    if (rend + 1 < n_scan) {
-                        const size_t nrend = run_end(rend + 1);
-                        fill_run(rend + 1, nrend, alias_buf);
-                        filled = nrend;
-                    }
-                    pos = rend + 1;
-                    (void)next;
-                }
-            } else {
-                for (uint32_t ci = 0; ci < candidates.size(); ++ci) {
-                    if (candidates[ci].page == kInvalidPage) continue;
-                    LeafExtentCache::Handle h;
-                    const uint8_t* leaf_ptr =
-                        pin_leaf_(candidates[ci].page,
-                                  static_cast<uint32_t>(candidates[ci].pages),
-                                  h);
-                    if (h.entry) scratch.pins.push_back(h);
-                    if (per_leaf) coder_->bind_leaf(*scan_setup, leaf_ptr);
-                    RawScanHeap heap{&sheap, W, ci};
-                    coder_->scan_leaf(*scan_setup, leaf_ptr, heap);
-                }
-            }
+            scan_range(0, n_scan, sheap, *scan_setup,
+                       harvest_mode ? &scratch.pool : nullptr, scratch.pins,
+                       scratch.leaf_ptrs);
         } else {
             const uint32_t T = std::min(config.search_threads,
                                         static_cast<uint32_t>(candidates.size()));
             auto& th = scratch.worker_heaps;
             if (th.size() < T) th.resize(T);
             for (auto& my : th) my.clear();
-            // No-cache parallel scan: leaf_ptrs is only pre-sized on the
-            // cache path (fill stage above); size it here or the worker
-            // write below is out of bounds (crashed with search_threads>1
-            // and cache off — caught by scripts/join_sim's probe pass).
-            if (!use_ord) scratch.leaf_ptrs.assign(candidates.size(), nullptr);
+            auto& wpool = scratch.worker_pools;
+            if (harvest_mode) {
+                if (wpool.size() < T) wpool.resize(T);
+                for (auto& p : wpool) pool_init(p, W);
+            }
             // Workers must fill the CALLING thread's leaf_ptrs — `scratch`
             // is thread_local, so referencing it inside the async worker
             // resolves to the worker's own (empty) instance.
-            auto& out_ptrs = scratch.leaf_ptrs;
+            auto& out_ptrs = scratch.leaf_ptrs;  // filled by the workers
             // Per-worker setups: local families own mutable per-leaf state
             // (a_d transform, LUTs) in the setup, so each worker builds its
             // own from the same query (identical arithmetic). Global
@@ -1212,30 +1403,31 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
                             own_setup = coder_->scan_setup(query);
                             use = own_setup.get();
                         }
-                        for (uint32_t pos = s; pos < e; ++pos) {
-                            const uint32_t c = use_ord ? ord[pos] : pos;
-                            if (candidates[c].page == kInvalidPage) continue;
-                            // Workers pin per leaf (in page-sorted order for
-                            // the cache path — no prefill stage; see fill
-                            // planning comment).
-                            LeafExtentCache::Handle h;
-                            const uint8_t* leaf_ptr =
-                                pin_leaf_(candidates[c].page,
-                                          static_cast<uint32_t>(
-                                              candidates[c].pages),
-                                          h);
-                            if (h.entry) wpins[ti].push_back(h);
-                            out_ptrs[c] = leaf_ptr;
-                            if (per_leaf) coder_->bind_leaf(*use, leaf_ptr);
-                            RawScanHeap heap{&my, W, c};
-                            coder_->scan_leaf(*use, leaf_ptr, heap);
-                        }
+                        scan_range(s, e, my, *use,
+                                   harvest_mode ? &wpool[ti] : nullptr,
+                                   wpins[ti], out_ptrs);
                     }));
             }
             for (auto& f : futs) f.get();
             // Adopt worker pins (refcounts held) so they live until guard exit.
             for (auto& v : wpins)
-                scratch.pins.insert(scratch.pins.end(), v.begin(), v.end());
+                scratch.pins.insert(scratch.pins.end(),
+                                    std::make_move_iterator(v.begin()),
+                                    std::make_move_iterator(v.end()));
+            if (harvest_mode) {
+                // Merge the per-worker pools (sentinels dropped below).
+                size_t total = 0;
+                for (auto& p : wpool) total += p.size();
+                scratch.pool.clear();
+                scratch.pool.reserve(total);
+                for (auto& p : wpool)
+                    scratch.pool.insert(scratch.pool.end(),
+                                        std::make_move_iterator(p.begin()),
+                                        std::make_move_iterator(p.end()));
+                scratch.pool.erase(std::remove_if(scratch.pool.begin(), scratch.pool.end(),
+                                                  pool_entry_is_sentinel),
+                                   scratch.pool.end());
+            }
 
             // Deterministic merge: collect every entry from all per-thread
             // heaps, then keep the top-W by (pq_dist asc, tie: leaf_slot,
@@ -1248,8 +1440,8 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
             sheap.reserve(total);
             for (auto& my : th) {
                 sheap.insert(sheap.end(),
-                            std::make_move_iterator(my.begin()),
-                            std::make_move_iterator(my.end()));
+                             std::make_move_iterator(my.begin()),
+                             std::make_move_iterator(my.end()));
             }
             if (sheap.size() > W) {
                 std::sort(sheap.begin(), sheap.end(),
@@ -1264,8 +1456,6 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
             }
         }
     }
-    }  // end feedback_active else-branch
-
     // Drop unfilled sentinel slots before materialization/rerank.
     sheap.erase(std::remove_if(sheap.begin(), sheap.end(),
                                heap_entry_is_sentinel),
@@ -1280,9 +1470,17 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
         qguard.bytes += static_cast<uint64_t>(c.pages) * kPageSize;
     qguard.reranked = sheap.size();
 
-    // Plain path (no payload locs, no W sweep): the shared per-query
-    // finalize pipeline — also used verbatim by search_batch().
+    // Plain path (no payload locs, no W sweep). Direct reads without a
+    // leaf cache finalize from the harvest pool (row_id / rerank distance /
+    // predicate verdict captured at scan time — no leaf pointer survives);
+    // the cache path shares the per-query finalize pipeline with
+    // search_batch().
     if (payload_locs == nullptr && !sweep) {
+        if (harvest_mode) {
+            finalize_pool_query_(query, k, coder_->metric(), manifest_.dim,
+                                 config, scratch.pool, sheap, scratch.results);
+            return scratch.results;
+        }
         finalize_query_(query, k, config, scratch, candidates,
                         scratch.leaf_ptrs, sheap, *scan_setup,
                         scratch.results);
@@ -1300,28 +1498,28 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
         // <=n_leaves extents — per-entry pinning would double-count cache
         // accesses and thrash the LRU). With the cache on, the fill stage
         // already resolved every pointer (and holds the pins) — reuse.
+        // Without it (rare payload/sweep variants), re-read only the
+        // leaves that actually hold a survivor.
         auto& ptrs = scratch.leaf_ptrs;
         if (!leaf_cache_) {
-            ptrs.clear();
-            ptrs.resize(candidates.size(), nullptr);
+            std::vector<uint8_t> need(candidates.size(), 0);
+            for (const auto& e : sheap) need[e.leaf_slot] = 1;
             for (uint32_t ci = 0; ci < candidates.size(); ++ci) {
-                if (candidates[ci].page == kInvalidPage) continue;
-                LeafExtentCache::Handle h;
+                if (!need[ci] || candidates[ci].page == kInvalidPage) continue;
+                LeafPin pin;
                 ptrs[ci] = pin_leaf_(candidates[ci].page,
                                      static_cast<uint32_t>(candidates[ci].pages),
-                                     h);
-                if (h.entry) scratch.pins.push_back(h);
+                                     pin);
+                scratch.pins.push_back(std::move(pin));
             }
         }
         for (const auto& e : sheap) {
             const uint32_t ci = e.leaf_slot;
-            const LeafCandidate& c = candidates[ci];
             const uint8_t* leaf_ptr = ptrs[ci];
             const auto* lh = reinterpret_cast<const TreeLeafHeader*>(leaf_ptr);
             const uint8_t* rids = leaf_ptr +
                 coder_->geometry(lh).rowids_offset;
             hf.push_back({e.pq_dist, load_rowid(rids, e.local_idx), leaf_ptr,
-                          mmap_base_ + static_cast<uint64_t>(c.page) * kPageSize,
                           e.local_idx});
         }
     }
@@ -1410,7 +1608,7 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
             }
             if (want_locs) {
                 results_loc.push_back({{entry.row_id, exact_dist},
-                                        entry.mmap_ptr, entry.local_idx});
+                                        nullptr, entry.local_idx});  // broken pending segmented storage / ABI v2
             } else {
                 results.push_back({entry.row_id, exact_dist});
             }
@@ -1426,7 +1624,7 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
             if (want_locs) {
                 results_loc.push_back({{entry.row_id,
                                          static_cast<float>(entry.pq_dist)},
-                                        entry.mmap_ptr, entry.local_idx});
+                                        nullptr, entry.local_idx});  // broken pending segmented storage / ABI v2
             } else {
                 results.push_back({entry.row_id,
                                    static_cast<float>(entry.pq_dist)});
@@ -1597,194 +1795,106 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
 
 namespace {
 
-/// Full pread (loops on short reads). Returns false on I/O error.
-bool pread_full(int fd, void* buf, size_t n, uint64_t off) {
-    auto* p = static_cast<uint8_t*>(buf);
-    while (n > 0) {
-        const ssize_t r = ::pread(fd, p, n, static_cast<off_t>(off));
-        if (r <= 0) return false;
-        p += r;
-        off += static_cast<uint64_t>(r);
-        n -= static_cast<size_t>(r);
+/// Double-buffered run reader for the direct sweep: a SMALL pool of
+/// prefetch threads (one per four sweep workers, min 1) reads the runs the
+/// workers will scan next. Each worker owns two slots (alternate runs) and
+/// a queue ticket; a prefetch thread reads one run = one `debug_read_pages`
+/// (its own access-layer group = one queue depth at the device), so the
+/// device sees up to `threads()` concurrent 4 MiB streams while the scan
+/// threads keep their cores: the direct-read kernel cost (page pinning) is
+/// ~0.4 us/KB and must not land on the hyperthread siblings of 16 scanners
+/// (measured: one prefetcher per worker cost ~20 % QPS).
+class RunPrefetcher {
+public:
+    RunPrefetcher(const IVFTreeIndex& idx, uint32_t workers, uint32_t threads)
+        : idx_(idx),
+          threads_(std::clamp<uint32_t>(threads ? threads : 1, 1u, workers)) {
+        slots_.resize(workers);
+        for (uint32_t t = 0; t < threads_; ++t)
+            th_.emplace_back([this] { loop(); });
     }
-    return true;
-}
-
-/// Harvest-pool entry for the sweep path: leaf buffers die at the next
-/// leaf (pread) or get unpinned (hot-set), so everything finalize needs
-/// from the leaf — row_id, coder-rerank distance, predicate verdict — is
-/// resolved at harvest time, right after the (query, leaf) scan.
-struct PoolEntry {
-    uint32_t pq_dist;
-    uint32_t leaf_slot;
-    uint32_t local_idx;
-    int64_t row_id;
-    float dist;        // exact distance when reranked, else unused
-    bool reranked;     // coder rerank computed at harvest time
-    bool pred_ok;      // harvest-time predicate verdict (true when no
-                       // predicates)
-};
-
-/// Total order on pool entries — IDENTICAL to the scan heap's
-/// (pq_dist, leaf_slot, local_idx) order. The pool is a W-bounded max-
-/// heap under this order, and its input stream contains every entry of
-/// the partial's FINAL heap (an entry in the final heap was never
-/// evicted, so it was present at the end of its own leaf's scan, i.e.
-/// harvested). Since fewer than W entries beat any final entry among
-/// ALL pushes, fewer beat it among the pool's (smaller) input — so the
-/// W-best pool provably contains every final entry. The pool size is
-/// exactly bounded (≤ W per query per partial): no cap heuristics, no
-/// overflow fallback path.
-inline bool pool_entry_less(const PoolEntry& a, const PoolEntry& b) {
-    if (a.pq_dist != b.pq_dist) return a.pq_dist < b.pq_dist;
-    if (a.leaf_slot != b.leaf_slot) return a.leaf_slot < b.leaf_slot;
-    return a.local_idx < b.local_idx;
-}
-inline bool pool_entry_is_sentinel(const PoolEntry& e) {
-    return e.pq_dist == 0xFFFFFFFFu;
-}
-inline void pool_init(std::vector<PoolEntry>& p, uint32_t w) {
-    p.clear();
-    p.assign(w, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, -1, 0.0f, false,
-                 false});
-}
-/// Would a scan-heap entry displace the pool's worst slot? (Cheap
-/// pq-dist-first compare; called per harvested candidate.)
-inline bool pool_should_replace(const std::vector<PoolEntry>& p,
-                                uint32_t pq_dist, uint32_t leaf_slot,
-                                uint32_t local_idx) {
-    const PoolEntry& f = p.front();
-    if (pq_dist != f.pq_dist) return pq_dist < f.pq_dist;
-    if (leaf_slot != f.leaf_slot) return leaf_slot < f.leaf_slot;
-    return local_idx < f.local_idx;
-}
-/// Sift-down replacement of the pool's worst slot.
-inline void pool_replace(std::vector<PoolEntry>& p, PoolEntry pe) {
-    p[0] = pe;
-    uint32_t pos = 0;
-    const uint32_t n = static_cast<uint32_t>(p.size());
-    while (true) {
-        const uint32_t left = 2 * pos + 1;
-        const uint32_t right = 2 * pos + 2;
-        uint32_t largest = pos;
-        if (left < n && pool_entry_less(p[largest], p[left]))
-            largest = left;
-        if (right < n && pool_entry_less(p[largest], p[right]))
-            largest = right;
-        if (largest == pos) break;
-        std::swap(p[pos], p[largest]);
-        pos = largest;
+    ~RunPrefetcher() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : th_) t.join();
     }
-}
+    RunPrefetcher(const RunPrefetcher&) = delete;
+    RunPrefetcher& operator=(const RunPrefetcher&) = delete;
 
-/// Dedup by row_id (closure may replicate vectors across leaves → same
-/// row_id appears with different distances → keep the min), adaptive
-/// shortlist cut, top-k, distance sort. Shared tail of every per-query
-/// finalize variant.
-void cut_topk_results_(std::vector<Candidate>& results, uint32_t k,
-                       const SearchConfig& config) {
-    // Dedup by row_id first (closure replication can store a row in
-    // several leaves; keep the min-dist copy).
-    std::sort(results.begin(), results.end(),
-              [](const Candidate& a, const Candidate& b) {
-                  if (a.row_id != b.row_id) return a.row_id < b.row_id;
-                  return a.dist < b.dist;
-              });
-    auto last = std::unique(results.begin(), results.end(),
-                            [](const Candidate& a, const Candidate& b) {
-                                return a.row_id == b.row_id;
-                            });
-    results.erase(last, results.end());
-    // TOTAL order (dist, row_id DESC) from here on: scan distances are
-    // integer LUT sums, so top-k boundaries routinely fall inside large
-    // exact-tie sets. nth_element/std::sort with a dist-only comparator
-    // are unstable — tie membership and order then depend on the input
-    // order, which DIFFERS between search() (route-order scan) and the
-    // search_batch sweep (page-order scan): found as the ARM
-    // PerQueryProbeFractionParity divergence (x86 coincided). Ties break
-    // toward HIGHER row_id: equally deterministic, and freshly inserted
-    // rows (monotonically growing ids) stay searchable among pq-dist
-    // ties instead of being crowded out by older equal-distance rows
-    // (the insert-searchability contract, test_tree_insert_delete).
-    const auto total_less = [](const Candidate& a, const Candidate& b) {
-        if (a.dist != b.dist) return a.dist < b.dist;
-        return a.row_id > b.row_id;
+    /// Queue a read of [page, page+pages) into worker `w`'s `slot` (0/1).
+    /// Only one pending read per slot; take() before requesting it again.
+    void request(uint32_t w, PageId page, uint32_t pages, int slot) {
+        std::lock_guard<std::mutex> lk(mu_);
+        Slot& s = slots_[w][slot];
+        s.page = page;
+        s.pages = pages;
+        s.pending = true;
+        queue_.push_back(w * 2 + slot);
+        cv_.notify_all();
+    }
+    /// Blocks until the slot's read completed. Returns the block (caller
+    /// owns the pin) and the wait in nanoseconds.
+    io::Buf take(uint32_t w, int slot, uint64_t* wait_ns) {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::unique_lock<std::mutex> lk(mu_);
+        Slot& s = slots_[w][slot];
+        cv_.wait(lk, [&] { return s.ready || err_; });
+        if (wait_ns)
+            *wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+        if (err_) std::rethrow_exception(err_);
+        io::Buf b = std::move(s.buf);
+        s.ready = false;
+        return b;
+    }
+
+private:
+    struct Slot {
+        PageId page = 0;
+        uint32_t pages = 0;
+        bool pending = false;
+        bool ready = false;
+        io::Buf buf;
     };
-    // Adaptive shortlist cut: keep up to W (not just k) and truncate at
-    // the first distance gap past k. Clustered queries cut at ~k, noisy
-    // queries keep the deep list. Off (0) or without rerank: plain top-k.
-    // Signal: the gap d[w]-d[k-1] against the top-k region's own typical
-    // gap (dimensionless, metric-transferable; see search()).
-    size_t keep = k;
-    if (config.adaptive_w_gap > 0 && config.rerank &&
-        results.size() > k) {
-        std::sort(results.begin(), results.end(), total_less);
-        const float dk = results[k - 1].dist;
-        const float g = (dk - results[0].dist) / static_cast<float>(k - 1);
-        const float scale = std::max(g, 1e-12f);
-        keep = results.size();
-        for (size_t w = k; w < results.size(); ++w) {
-            if (results[w].dist - dk > config.adaptive_w_gap * scale) {
-                keep = w;
-                break;
+    void loop() {
+        for (;;) {
+            uint32_t key;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+                if (queue_.empty()) return;
+                key = queue_.front();
+                queue_.pop_front();
             }
+            Slot& s = slots_[key / 2][key % 2];
+            try {
+                io::Buf b = idx_.debug_read_pages(s.page, s.pages);
+                std::lock_guard<std::mutex> lk(mu_);
+                s.buf = std::move(b);
+                s.pending = false;
+                s.ready = true;
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(mu_);
+                err_ = std::current_exception();
+            }
+            cv_.notify_all();
         }
     }
-    if (results.size() > keep) {
-        std::nth_element(results.begin(), results.begin() + keep,
-                         results.end(), total_less);
-        results.resize(keep);
-    }
-    std::sort(results.begin(), results.end(), total_less);
-}
 
-/// Pool-based finalize for the pread sweep path: look up each merged-
-/// heap survivor's row_id (and, when the coder rerank ran eagerly at
-/// harvest, its exact distance) in the query's pool. exact_rerank_base
-/// reranks lazily here through the row_id — no leaf pointer needed.
-void finalize_pool_query_(const float* query, uint32_t k,
-                          MetricKind metric, uint32_t dim,
-                          const SearchConfig& config,
-                          std::vector<PoolEntry>& pool,
-                          const std::vector<HeapEntry>& heap,
-                          std::vector<Candidate>& results) {
-    std::sort(pool.begin(), pool.end(),
-              [](const PoolEntry& a, const PoolEntry& b) {
-                  if (a.leaf_slot != b.leaf_slot)
-                      return a.leaf_slot < b.leaf_slot;
-                  return a.local_idx < b.local_idx;
-              });
-    results.clear();
-    results.reserve(heap.size());
-    for (const auto& e : heap) {
-        const auto it = std::lower_bound(
-            pool.begin(), pool.end(), e,
-            [](const PoolEntry& p, const HeapEntry& h) {
-                if (p.leaf_slot != h.leaf_slot)
-                    return p.leaf_slot < h.leaf_slot;
-                return p.local_idx < h.local_idx;
-            });
-        if (it == pool.end() || it->leaf_slot != e.leaf_slot ||
-            it->local_idx != e.local_idx) {
-            continue;  // defensive: containment is proven, this is unreachable
-        }
-        if (!it->pred_ok) continue;  // harvest-time predicate verdict
-        float dist;
-        if (it->reranked) {
-            dist = it->dist;
-        } else if (config.rerank && config.exact_rerank_base) {
-            const float* v = config.exact_rerank_base +
-                             static_cast<size_t>(it->row_id) * dim;
-            dist = (metric == MetricKind::InnerProduct)
-                       ? -simd::dot_f32(query, v, dim)
-                       : simd::l2sq_f32(query, v, dim);
-        } else {
-            dist = static_cast<float>(e.pq_dist);
-        }
-        results.push_back({it->row_id, dist});
-    }
-    cut_topk_results_(results, k, config);
-}
+    const IVFTreeIndex& idx_;
+    using workers_ = uint32_t;  // (count kept by slots_.size())
+    std::vector<std::array<Slot, 2>> slots_;
+    std::vector<std::thread> th_;
+    const uint32_t threads_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<uint32_t> queue_;
+    bool stop_ = false;
+    std::exception_ptr err_;
+};
 
 }  // namespace
 
@@ -1807,32 +1917,15 @@ void IVFTreeIndex::finalize_query_(const float* query, uint32_t k,
         auto& hf = scratch.heap_full;
         hf.clear();
         hf.reserve(sheap.size());
-        // Pin each candidate leaf ONCE (heap entries reference the same
-        // <=n_leaves extents — per-entry pinning would double-count cache
-        // accesses and thrash the LRU). With the cache on, the fill stage
-        // (query-major) or the sweep (batch) already resolved every
-        // pointer (and holds the pins) — reuse.
-        if (!leaf_cache_) {
-            ptrs.clear();
-            ptrs.resize(candidates.size(), nullptr);
-            for (uint32_t ci = 0; ci < candidates.size(); ++ci) {
-                if (candidates[ci].page == kInvalidPage) continue;
-                LeafExtentCache::Handle h;
-                ptrs[ci] = pin_leaf_(candidates[ci].page,
-                                     static_cast<uint32_t>(candidates[ci].pages),
-                                     h);
-                if (h.entry) scratch.pins.push_back(h);
-            }
-        }
+        // Every pointer was resolved by the scan (cache pins held until
+        // the guard exits, or the batch's pinned sweep). Nothing to re-read.
         for (const auto& e : sheap) {
             const uint32_t ci = e.leaf_slot;
-            const LeafCandidate& c = candidates[ci];
             const uint8_t* leaf_ptr = ptrs[ci];
             const auto* lh = reinterpret_cast<const TreeLeafHeader*>(leaf_ptr);
             const uint8_t* rids = leaf_ptr +
                 coder_->geometry(lh).rowids_offset;
             hf.push_back({e.pq_dist, load_rowid(rids, e.local_idx), leaf_ptr,
-                          mmap_base_ + static_cast<uint64_t>(c.page) * kPageSize,
                           e.local_idx});
         }
     }
@@ -2077,14 +2170,15 @@ void IVFTreeIndex::search_batch(
                                 pruned.reserve(s.candidates.size());
                                 for (const auto& cand : s.candidates) {
                                     if (cand.page == kInvalidPage) continue;
-                                    LeafExtentCache::Handle h;
+                                    LeafPin pin;
                                     const uint8_t* leaf_ptr = pin_leaf_(
                                         cand.page,
                                         static_cast<uint32_t>(cand.pages),
-                                        h);
-                                    if (h.entry) rscratch.pins.push_back(h);
+                                        pin);
+                                    rscratch.pins.push_back(std::move(pin));
                                     const uint8_t* summary =
                                         leaf_ptr + leaf_filter_offset();
+                                    if (getenv("SEXTANT_DBG_ROUTE")) std::fprintf(stderr, "[dbg batch-prune] q=%u page=%llu keep=%d\n", i, (unsigned long long)cand.page, (int)summary_may_match(summary, manifest_.summary_size, manifest_.schema, qcfg.predicates, s.pred_col_indices, s.geo_lng_col_indices));
                                     if (summary_may_match(
                                             summary, manifest_.summary_size,
                                             manifest_.schema,
@@ -2111,7 +2205,10 @@ void IVFTreeIndex::search_batch(
                         }
                     }
                     s.W = W;
-                    continue;  // pins released below with route pins
+                    // Summary-pruning pins of this query: released here
+                    // (the `continue` below would skip the common release).
+                    release_leaf_pins_(rscratch.pins);
+                    continue;
                 }
                 const auto tr0 = std::chrono::steady_clock::now();
                 const RouteStatus st =
@@ -2214,22 +2311,19 @@ void IVFTreeIndex::search_batch(
         static_cast<uint32_t>(uleaves.size());
 
     // --- Read layer: ONE path with two backends ---
-    // No-cache: direct preads into a per-thread buffer (page-ordered
-    // sequential streams; the ZFS mmap fault path measured 2.4x slower
-    // cold). Hot-set (cache on): pin, scan+harvest, UNPIN — pins held
+    // Direct reads (no leaf cache): page-ordered runs of page-adjacent
+    // leaves (<= kSweepRunBytes per request) into pooled buffers, the next
+    // run read by a per-worker prefetch thread while the current one is
+    // scanned. Hot-set (cache on): pin, scan+harvest, UNPIN — pins held
     // longer disable eviction (measured: the "bounded" cache silently
     // held the full working set). Both backends harvest everything
     // finalize needs from the leaf into W-bounded pools (row_id, rerank
-    // distance, predicate verdict) — no mmap pointers anywhere in the
-    // batch path. exact_rerank_base reranks lazily through the row_id.
-    const bool pread_sweep = !leaf_cache_;
-    uint32_t max_extent_pages = 0;
-    if (pread_sweep) {
-        for (const auto& ul : uleaves)
-            max_extent_pages = std::max(max_extent_pages, ul.pages);
-    }
+    // distance, predicate verdict) — no leaf pointer survives the leaf.
+    // exact_rerank_base reranks lazily through the row_id.
+    const bool direct_sweep = !leaf_cache_;
     const bool eager_rerank =
         config.rerank && !config.exact_rerank_base;
+    constexpr uint64_t kSweepRunBytes = 4ull << 20;
 
     // --- Phase 3: sweep unique leaves in page order (parallel chunks) ---
     // Threads claim contiguous chunks of the page-ordered unique-leaf
@@ -2249,16 +2343,17 @@ void IVFTreeIndex::search_batch(
         std::mutex adopt_mu;
         std::atomic<uint32_t> next_chunk{0};
         constexpr uint32_t kChunk = 32;  // page-adjacent leaves per claim
+        // Shared prefetch pool (direct backend): one prefetch thread per
+        // four sweep workers. Workers get a stable slot index on entry.
+        std::shared_ptr<RunPrefetcher> pf_pool;
+        if (direct_sweep)
+            pf_pool = std::make_shared<RunPrefetcher>(*this, T, T / 4);
+        std::atomic<uint32_t> next_slot{0};
         auto sweep_worker = [&]() {
+            const uint32_t my_slot = next_slot.fetch_add(1, std::memory_order_relaxed);
             std::vector<Partial> my_partials;
             std::unordered_map<uint32_t, size_t> pmap;  // qidx → partial
-            // Pread scratch: one buffer per thread (the scan + harvest of
-            // leaf L complete before the next leaf's pread reuses it).
-            std::vector<uint8_t> pread_buf(
-                pread_sweep
-                    ? static_cast<size_t>(max_extent_pages) * kPageSize
-                    : 0);
-            // Per-worker scan+harvest wall (excludes preads): feeds the
+            // Per-worker scan+harvest wall (excludes reads): feeds the
             // batch.scan_ns overlap-decomposition metric.
             uint64_t my_scan_ns = 0;
             // Filter columns of the CURRENT leaf, parsed once per leaf
@@ -2270,80 +2365,62 @@ void IVFTreeIndex::search_batch(
             std::vector<uint8_t> expand_buf;
             const uint32_t expand_min =
                 resolve_expand_min_refs(config.batch_expand_min_refs);
+            // Direct backend: double-buffered run reads. The prefetch
+            // thread owns the other buffer while this one scans.
+            std::shared_ptr<RunPrefetcher> pf = pf_pool;
+            struct SweepRun { uint32_t first, count; PageId page; uint32_t pages; };
+            std::vector<SweepRun> runs;
             for (;;) {
                 const uint32_t start =
                     next_chunk.fetch_add(kChunk, std::memory_order_relaxed);
                 if (start >= n_unique) break;
                 const uint32_t end = std::min(start + kChunk, n_unique);
-                if (end < n_unique) {
-                    // Read-ahead the NEXT chunk while scanning this one:
-                    // each thread's blocking preads serialize against its
-                    // scans (measured: read wall ~23% of per-thread time
-                    // while aggregate disk demand sits far below the
-                    // device). WILLNEED gives the kernel the whole chunk
-                    // scan (~hundreds of ms) to prefetch the next ~tens
-                    // of MB — the per-thread pread then hits warm pages.
-                    // No threads, no rings; the engine already relies on
-                    // fadvise prefetch on the cache fill path.
-                    const uint32_t nend =
-                        std::min(end + kChunk, n_unique);
-                    if (pread_sweep) {
-                        const auto& nb = uleaves[end];
-                        const auto& ne = uleaves[nend - 1];
-                        ::posix_fadvise(
-                            fd_,
-                            static_cast<off_t>(nb.page) * kPageSize,
-                            static_cast<off_t>(
-                                ne.page + ne.pages - nb.page) * kPageSize,
-                            POSIX_FADV_WILLNEED);
-                    } else {
-                        // Cache backend: hint only NON-RESIDENT extents —
-                        // resident leaves would waste disk reads (the
-                        // probe is a cheap shard-lock lookup per leaf).
-                        for (uint32_t li2 = end; li2 < nend; ++li2) {
-                            const auto& nl = uleaves[li2];
-                            if (leaf_cache_->contains(nl.page))
-                                continue;
-                            ::posix_fadvise(
-                                fd_,
-                                static_cast<off_t>(nl.page) * kPageSize,
-                                static_cast<off_t>(nl.pages) * kPageSize,
-                                POSIX_FADV_WILLNEED);
-                        }
+                io::Buf cur;                 // current run block (direct)
+                const SweepRun* cur_run = nullptr;
+                if (direct_sweep) {
+                    // Pack the chunk's page-adjacent leaves into runs.
+                    runs.clear();
+                    for (uint32_t li = start; li < end;) {
+                        SweepRun r{li, 1, uleaves[li].page, uleaves[li].pages};
+                        while (li + r.count < end &&
+                               uleaves[li + r.count - 1].page + uleaves[li + r.count - 1].pages ==
+                                   uleaves[li + r.count].page &&
+                               (static_cast<uint64_t>(uleaves[li + r.count].page + uleaves[li + r.count].pages) - r.page) * kPageSize <= kSweepRunBytes)
+                            ++r.count;
+                        // Whole run: first page .. end of the last member.
+                        r.pages = static_cast<uint32_t>(
+                        uleaves[li + r.count - 1].page + uleaves[li + r.count - 1].pages - r.page);
+                        li += r.count;
+                        runs.push_back(r);
                     }
+                    pf->request(my_slot, runs[0].page, runs[0].pages, 0);
                 }
+                uint32_t run_i = 0;
+                uint64_t wait_ns = 0;
                 for (uint32_t li = start; li < end; ++li) {
                     const auto& ul = uleaves[li];
-                    LeafExtentCache::Handle h;
+                    LeafPin pin;
                     const uint8_t* leaf_ptr;
-                    if (pread_sweep) {
-                        // Direct pread: page-ordered sequential streams,
-                        // no mmap faults, no page-cache pollution.
-                        // Read wall is accumulated for the effective-
-                        // bandwidth / uncoalesced-capacity metrics.
-                        const size_t bytes =
-                            static_cast<size_t>(ul.pages) * kPageSize;
-                        const auto tr0 = std::chrono::steady_clock::now();
-                        const bool ok =
-                            pread_full(fd_, pread_buf.data(), bytes,
-                                       static_cast<uint64_t>(ul.page) *
-                                           kPageSize);
-                        batch_stats_.on_read(
-                            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                std::chrono::steady_clock::now() - tr0)
-                                .count());
-                        if (!ok) {
-                            continue;  // I/O error: leaf contributes
-                                       // nothing (mmap would SIGBUS)
+                    if (direct_sweep) {
+                        const SweepRun& r = runs[run_i];
+                        if (li == r.first) {
+                            // Next run's read overlaps this run's scans.
+                            if (run_i + 1 < runs.size())
+                                pf->request(my_slot, runs[run_i + 1].page, runs[run_i + 1].pages, (run_i + 1) & 1);
+                            cur = pf->take(my_slot, run_i & 1, &wait_ns);
+                            cur_run = &r;
                         }
-                        leaf_ptr = pread_buf.data();
+                        // The wait for the run's read happened in take()
+                        // (overlapped with the previous run's scans); it
+                        // is accumulated there.
+                        leaf_ptr = u8(cur.data()) + static_cast<uint64_t>(ul.page - cur_run->page) * kPageSize;
                     } else {
-                        // Cache backend: fill preads block the worker the
+                        // Cache backend: fill reads block the worker the
                         // same way — feed batch read_ns on MISS only (the
                         // hit path is lock+LRU, not a read).
                         const auto tr0 = std::chrono::steady_clock::now();
                         bool hit = true;
-                        leaf_ptr = pin_leaf_(ul.page, ul.pages, h, &hit);
+                        leaf_ptr = pin_leaf_(ul.page, ul.pages, pin, &hit);
                         if (!hit) {
                             batch_stats_.on_read(
                                 std::chrono::duration_cast<
@@ -2351,6 +2428,10 @@ void IVFTreeIndex::search_batch(
                                     std::chrono::steady_clock::now() - tr0)
                                     .count());
                         }
+                    }
+                    if (wait_ns) {  // read wait attributed to the run's first leaf
+                        batch_stats_.on_read(wait_ns);
+                        wait_ns = 0;
                     }
                     // Scan+harvest wall for this leaf (read excluded).
                     const auto ts0 = std::chrono::steady_clock::now();
@@ -2404,7 +2485,7 @@ void IVFTreeIndex::search_batch(
                     // its worst slot (cheap pq-dist compare first;
                     // row-id/rerank/predicate work only on admission).
                     auto harvest = [&](QueryState& s, Partial* p,
-                                       const ProbeRef& fr) {
+                                        const ProbeRef& fr) {
                         const auto* lh = reinterpret_cast<
                             const TreeLeafHeader*>(leaf_ptr);
                         const uint8_t* rids =
@@ -2506,11 +2587,22 @@ void IVFTreeIndex::search_batch(
                     // Hot-set: the leaf's harvest is complete — nothing
                     // references the buffer. Unpin so the entry can
                     // evict (pins held longer disable eviction).
-                    if (h.entry) leaf_cache_->unpin(h);
+                    if (pin.cache.entry) leaf_cache_->unpin(pin.cache);
                     my_scan_ns +=
                         std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - ts0)
                             .count();
+                    // End of the current run: nothing references the block.
+                    if (direct_sweep && li + 1 == cur_run->first + cur_run->count) {
+                        // End of the current run: nothing references the
+                        // block. Release it to the SHARED pool so a reader
+                        // thread reuses it (a fresh block per run would cost
+                        // an mmap + 1024 page faults inside pread).
+                        cur.unpin();
+                        io_->pool().quiesce_shared();
+                        cur_run = nullptr;
+                        ++run_i;
+                    }
                 }
             }
             std::lock_guard<std::mutex> lk(adopt_mu);
@@ -2700,8 +2792,7 @@ std::vector<Candidate> IVFTreeIndex::search_brute_force_filtered(
             const PageId page = node_stack.back();
             node_stack.pop_back();
             if (page == kInvalidPage) continue;
-            const uint8_t* node_ptr = mmap_base_ +
-                static_cast<uint64_t>(page) * kPageSize;
+            const uint8_t* node_ptr = node_ptr_(page);  // resident
             const auto* nh =
                 reinterpret_cast<const TreeNodeHeader*>(node_ptr);
             const uint8_t* p = node_ptr + sizeof(TreeNodeHeader);
@@ -2749,50 +2840,72 @@ std::vector<Candidate> IVFTreeIndex::search_brute_force_filtered(
     // be emitted in result order (entry i <-> results[i]), like search().
     std::vector<ResultWithLoc> results_loc;
 
-    for (const auto& li : all_leaves) {
-        const uint8_t* leaf_ptr = mmap_base_ +
-            static_cast<uint64_t>(li.page) * kPageSize;
-        const auto* lh = reinterpret_cast<const TreeLeafHeader*>(leaf_ptr);
-        const uint32_t count = lh->count;
-        if (count == 0) continue;
+    // Page-ordered sweep: one direct read per run of page-adjacent leaves
+    // (the DFS collects leaves in tree order; the file is in leaf order).
+    std::sort(all_leaves.begin(), all_leaves.end(),
+              [](const LeafInfo& a, const LeafInfo& b) { return a.page < b.page; });
+    constexpr uint64_t kBruteRunBytes = 4ull << 20;
+    for (size_t i = 0; i < all_leaves.size();) {
+        size_t j = i;
+        uint64_t bytes = all_leaves[i].pages * kPageSize;
+        while (j + 1 < all_leaves.size() &&
+               all_leaves[j].page + all_leaves[j].pages == all_leaves[j + 1].page &&
+               bytes + all_leaves[j + 1].pages * kPageSize <= kBruteRunBytes) {
+            ++j;
+            bytes += all_leaves[j].pages * kPageSize;
+        }
+        const PageId first = all_leaves[i].page;
+        const uint32_t run_pages = static_cast<uint32_t>(
+            all_leaves[j].page + all_leaves[j].pages - first);
+        io::Buf block = read_pages_(first, run_pages);
+        for (size_t k = i; k <= j; ++k) {
+            const uint8_t* leaf_ptr =
+                u8(block.data()) + static_cast<uint64_t>(all_leaves[k].page - first) * kPageSize;
+            const auto* lh = reinterpret_cast<const TreeLeafHeader*>(leaf_ptr);
+            const uint32_t count = lh->count;
+            if (count == 0) continue;
 
-        // Summary check: skip leaves that can't match.
-        const uint8_t* summary = leaf_ptr + leaf_filter_offset();
-        const bool leaf_may = summary_may_match(
-            summary, summary_size, manifest_.schema,
-            config.predicates, pred_col_indices, geo_lng_col_indices);
-        if (!leaf_may)
-            continue;
-
-        // Parse filter columns for this leaf.
-        auto layout = LeafFilterLayout::from_geometry(
-            leaf_ptr, coder_->geometry(lh));
-        auto col_views = parse_filter_columns(layout.filter_base, count,
-                                                manifest_.schema);
-
-        // Scan all rows: find exact matches.
-        for (uint32_t i = 0; i < count; ++i) {
-            if (!eval_all_predicates(col_views, manifest_.schema, i,
-                                       config.predicates, pred_col_indices, geo_lng_col_indices))
+            // Summary check: skip leaves that can't match.
+            const uint8_t* summary = leaf_ptr + leaf_filter_offset();
+            const bool leaf_may = summary_may_match(
+                summary, summary_size, manifest_.schema,
+                config.predicates, pred_col_indices, geo_lng_col_indices);
+            if (!leaf_may)
                 continue;
 
-            // Exact match — decode the row and compute the distance.
-            // Caller-provided exact rerank against the original f32 corpus
-            // takes precedence over the coder's decode (same as search()).
-            float dist;
-            if (config.exact_rerank_base) {
-                const float* v = config.exact_rerank_base +
-                    static_cast<size_t>(load_rowid(layout.row_ids_base, i)) * manifest_.dim;
-                dist = (metric == MetricKind::InnerProduct)
-                           ? -simd::dot_f32(query, v, manifest_.dim)
-                           : simd::l2sq_f32(query, v, manifest_.dim);
-            } else {
-                dist = coder_->rerank(query, leaf_ptr, i, nullptr);
-            }
-            results_loc.push_back({{load_rowid(layout.row_ids_base, i), dist}, leaf_ptr, i});
-        }
-    }
+            // Parse filter columns for this leaf.
+            auto layout = LeafFilterLayout::from_geometry(
+                leaf_ptr, coder_->geometry(lh));
+            auto col_views = parse_filter_columns(layout.filter_base, count,
+                                                    manifest_.schema);
 
+            // Scan all rows: find exact matches.
+            for (uint32_t r = 0; r < count; ++r) {
+                if (!eval_all_predicates(col_views, manifest_.schema, r,
+                                            config.predicates, pred_col_indices, geo_lng_col_indices))
+                    continue;
+
+                // Exact match — decode the row and compute the distance.
+                // Caller-provided exact rerank against the original f32 corpus
+                // takes precedence over the coder's decode (same as search()).
+                float dist;
+                if (config.exact_rerank_base) {
+                    const float* v = config.exact_rerank_base +
+                        static_cast<size_t>(load_rowid(layout.row_ids_base, r)) * manifest_.dim;
+                    dist = (metric == MetricKind::InnerProduct)
+                               ? -simd::dot_f32(query, v, manifest_.dim)
+                               : simd::l2sq_f32(query, v, manifest_.dim);
+                } else {
+                    dist = coder_->rerank(query, leaf_ptr, r, nullptr);
+                }
+                // broken pending segmented storage / ABI v2: no leaf pointer outlives the run
+                results_loc.push_back({{load_rowid(layout.row_ids_base, r), dist}, nullptr, r});
+            }
+        }
+        block.unpin();
+        io_->pool().quiesce();
+        i = j + 1;
+    }
     // Dedup by row_id (closure replication stores a row in several leaves —
     // and this path walks every surviving replica slot — keep the min-dist
     // copy), then the engine-wide total order (dist, row_id DESC) from

@@ -261,7 +261,11 @@ void ScalarLloydMaxQuantizer::train_shape(const float* samples, uint64_t n,
     // Stage 1: full Lloyd-Max training (levels_ = per-dim MSE-optimal).
     train(samples, n, n_restarts, lloyd_iters);
 
-    // Stage 2: alternating LS factorization  lm_d[k] ≈ lo_d + step_d·f[k].
+    factorize_shape_();
+}
+
+void ScalarLloydMaxQuantizer::factorize_shape_() {
+    // Stage 2 (of train_shape): alternating LS factorization  lm_d[k] ≈ lo_d + step_d·f[k].
     // Init f = linear; iterate (per-dim (lo,step) fit) <-> (f = mean_d
     // (lm_d[k]-lo_d)/step_d). Converges in <8 iterations (measured).
     std::vector<float> f(K_);
@@ -319,6 +323,225 @@ void ScalarLloydMaxQuantizer::train_shape(const float* samples, uint64_t n,
     }
     mode_ = 2;
     compute_bounds_();
+}
+
+// ---------------------------------------------------------------------------
+// Gate-0c: the same fits from per-dimension HISTOGRAMS (piecewise-uniform
+// density). Mirrors lloyd_max_1d / train() step for step — assignment by
+// upper_bound on level midpoints, one dead-level reseed per iteration, centroid
+// update, same convergence test, same seeds — so a histogram with all values in
+// distinct bins reproduces the sample fit up to fp rounding.
+// ---------------------------------------------------------------------------
+namespace {
+
+/// One Lloyd-Max run over a uniform histogram: bin i = [x0 + i·w, x0 + (i+1)·w)
+/// with mass cnt[i]. A bin straddling a boundary contributes its partial mass
+/// and first moment to each side.
+std::vector<float> lloyd_max_1d_hist(const uint64_t* cnt, uint32_t B, double x0,
+                                     double w, uint32_t num_levels,
+                                     uint32_t iters,
+                                     const std::vector<float>& init) {
+    std::vector<float> levels = init;
+    std::sort(levels.begin(), levels.end());
+    std::vector<float> bounds(num_levels - 1);
+    std::vector<double> sums(num_levels, 0.0), mass(num_levels, 0.0);
+
+    for (uint32_t iter = 0; iter < iters; ++iter) {
+        for (uint32_t i = 0; i < num_levels - 1; ++i)
+            bounds[i] = 0.5f * (levels[i] + levels[i + 1]);
+        std::fill(sums.begin(), sums.end(), 0.0);
+        std::fill(mass.begin(), mass.end(), 0.0);
+        for (uint32_t i = 0; i < B; ++i) {
+            if (!cnt[i]) continue;
+            const float a = static_cast<float>(x0 + w * i);
+            const float b = static_cast<float>(x0 + w * (i + 1));
+            uint32_t k = static_cast<uint32_t>(
+                std::upper_bound(bounds.begin(), bounds.end(), a) -
+                bounds.begin());
+            float s = a;
+            while (true) {
+                const float e = k < num_levels - 1 ? std::min(b, bounds[k]) : b;
+                if (e > s) {
+                    const double m = static_cast<double>(cnt[i]) * (e - s) / w;
+                    mass[k] += m;
+                    sums[k] += m * 0.5 * (s + e);
+                }
+                if (k >= num_levels - 1 || e >= b) break;
+                s = e;
+                ++k;
+            }
+        }
+
+        // Reseed ONE dead level at the bin center with the max quantization
+        // error (histogram analogue of "worst-served data point").
+        for (uint32_t k = 0; k < num_levels; ++k) {
+            if (mass[k] > 0) continue;
+            float worst_err = -1.0f;
+            float worst_val = levels[k];
+            for (uint32_t i = 0; i < B; ++i) {
+                if (!cnt[i]) continue;
+                const float c = static_cast<float>(x0 + w * (i + 0.5));
+                const uint32_t idx = static_cast<uint32_t>(
+                    std::upper_bound(bounds.begin(), bounds.end(), c) -
+                    bounds.begin());
+                const float err = std::fabs(c - levels[idx]);
+                if (err > worst_err) {
+                    worst_err = err;
+                    worst_val = c;
+                }
+            }
+            levels[k] = worst_val;
+            std::sort(levels.begin(), levels.end());
+            break;
+        }
+
+        bool converged = true;
+        for (uint32_t k = 0; k < num_levels; ++k) {
+            if (mass[k] > 0) {
+                float new_level = static_cast<float>(sums[k] / mass[k]);
+                if (std::fabs(new_level - levels[k]) > 1e-8f)
+                    converged = false;
+                levels[k] = new_level;
+            }
+        }
+        if (converged) break;
+    }
+
+    std::sort(levels.begin(), levels.end());
+    return levels;
+}
+
+/// MSE of a level set under the piecewise-uniform density (a segment [s,e]
+/// of a bin contributes mass·((mid − level)² + (e − s)²/12)).
+double hist_mse(const uint64_t* cnt, uint32_t B, double x0, double w,
+                const std::vector<float>& levels) {
+    const uint32_t num_levels = static_cast<uint32_t>(levels.size());
+    std::vector<float> bounds(num_levels - 1);
+    for (uint32_t i = 0; i < num_levels - 1; ++i)
+        bounds[i] = 0.5f * (levels[i] + levels[i + 1]);
+    double total = 0.0, total_mass = 0.0;
+    for (uint32_t i = 0; i < B; ++i) {
+        if (!cnt[i]) continue;
+        const float a = static_cast<float>(x0 + w * i);
+        const float b = static_cast<float>(x0 + w * (i + 1));
+        total_mass += static_cast<double>(cnt[i]);
+        uint32_t k = static_cast<uint32_t>(
+            std::upper_bound(bounds.begin(), bounds.end(), a) - bounds.begin());
+        float s = a;
+        while (true) {
+            const float e = k < num_levels - 1 ? std::min(b, bounds[k]) : b;
+            if (e > s) {
+                const double mid = 0.5 * (s + e);
+                const double d = mid - levels[k];
+                total += static_cast<double>(cnt[i]) * (e - s) / w *
+                         (d * d + (e - s) * (e - s) / 12.0);
+            }
+            if (k >= num_levels - 1 || e >= b) break;
+            s = e;
+            ++k;
+        }
+    }
+    return total_mass > 0 ? total / total_mass : 0.0;
+}
+
+}  // namespace
+
+void ScalarLloydMaxQuantizer::train_from_histogram(
+    const MarginalHistogram& h, uint32_t n_restarts, uint32_t lloyd_iters) {
+    if (h.dim != dim_)
+        throw Error(ErrorCode::InvalidParam,
+                    "ScalarLloydMaxQuantizer::train_from_histogram: histogram dim " +
+                        std::to_string(h.dim) + " != quantizer dim " +
+                        std::to_string(dim_));
+    if (h.bins < 2)
+        throw Error(ErrorCode::InvalidParam,
+                    "ScalarLloydMaxQuantizer::train_from_histogram: need >= 2 bins");
+
+    const uint32_t n_threads =
+        std::min<uint32_t>(train_threads_ ? train_threads_ : 1, dim_);
+    const auto train_dim_range = [&](uint32_t d_begin, uint32_t d_end) {
+        for (uint32_t d = d_begin; d < d_end; ++d) {
+            const uint64_t* cnt = h.counts + static_cast<size_t>(d) * h.bins;
+            const double lo = h.edges[2 * d], hi = h.edges[2 * d + 1];
+            uint64_t total = 0;
+            for (uint32_t i = 0; i < h.bins; ++i) total += cnt[i];
+            float* lv = &levels_[static_cast<size_t>(d) * K_];
+            if (total == 0 || hi <= lo) {
+                // Degenerate dimension (constant / empty): all levels on lo.
+                for (uint32_t k = 0; k < K_; ++k) lv[k] = static_cast<float>(lo);
+                continue;
+            }
+            const double w = (hi - lo) / h.bins;
+
+            // Init 1: uniform quantiles of the cumulative mass.
+            std::vector<double> cum(h.bins);
+            {
+                double acc = 0;
+                for (uint32_t i = 0; i < h.bins; ++i) {
+                    acc += static_cast<double>(cnt[i]);
+                    cum[i] = acc;
+                }
+            }
+            const auto center = [&](uint32_t i) {
+                return static_cast<float>(lo + w * (i + 0.5));
+            };
+            std::vector<float> quantile_init(K_);
+            for (uint32_t k = 0; k < K_; ++k) {
+                const double frac = static_cast<double>(k) / (K_ - 1);
+                const uint32_t i = static_cast<uint32_t>(
+                    std::upper_bound(cum.begin(), cum.end(), frac * total) -
+                    cum.begin());
+                quantile_init[k] = center(std::min(i, h.bins - 1));
+            }
+
+            auto best = lloyd_max_1d_hist(cnt, h.bins, lo, w, K_, lloyd_iters,
+                                          quantile_init);
+            double best_mse = hist_mse(cnt, h.bins, lo, w, best);
+
+            // Restarts: spaced random positions — level k draws the bin at a
+            // random mass position inside the k-th slice of the distribution.
+            std::mt19937 rng(42 + d);
+            for (uint32_t r = 1; r < n_restarts; ++r) {
+                std::vector<float> init(K_);
+                for (uint32_t k = 0; k < K_; ++k) {
+                    std::uniform_real_distribution<double> u(
+                        static_cast<double>(k) / K_,
+                        static_cast<double>(k + 1) / K_);
+                    const uint32_t i = static_cast<uint32_t>(
+                        std::upper_bound(cum.begin(), cum.end(), u(rng) * total) -
+                        cum.begin());
+                    init[k] = center(std::min(i, h.bins - 1));
+                }
+                auto cand = lloyd_max_1d_hist(cnt, h.bins, lo, w, K_,
+                                              lloyd_iters, init);
+                const double mse = hist_mse(cnt, h.bins, lo, w, cand);
+                if (mse < best_mse) {
+                    best_mse = mse;
+                    best = std::move(cand);
+                }
+            }
+            std::memcpy(lv, best.data(), K_ * sizeof(float));
+        }
+    };
+    if (n_threads <= 1) {
+        train_dim_range(0, dim_);
+    } else {
+        std::vector<std::thread> ts;
+        const uint32_t per = (dim_ + n_threads - 1) / n_threads;
+        for (uint32_t t = 0; t < n_threads; ++t) {
+            const uint32_t b = t * per;
+            if (b >= dim_) break;
+            ts.emplace_back(train_dim_range, b, std::min(dim_, b + per));
+        }
+        for (auto& t : ts) t.join();
+    }
+    compute_bounds_();
+}
+
+void ScalarLloydMaxQuantizer::train_shape_from_histogram(
+    const MarginalHistogram& h, uint32_t n_restarts, uint32_t lloyd_iters) {
+    train_from_histogram(h, n_restarts, lloyd_iters);
+    factorize_shape_();
 }
 
 void ScalarLloydMaxQuantizer::compute_bounds_() {

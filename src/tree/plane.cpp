@@ -670,13 +670,14 @@ bool parse_plane_header(const uint8_t* data, size_t len, PlaneMeta* meta,
 }
 
 std::unique_ptr<PlaneIndex> PlaneIndex::parse(const uint8_t* data,
-                                              size_t len) {
+                                              size_t len,
+                                              bool require_blocks) {
     PlaneHeaderDisk h;
     if (len < sizeof(h)) return nullptr;
     std::memcpy(&h, data, sizeof(h));
     if (h.magic != kPlaneMagic || h.version != kPlaneVersion) return nullptr;
     auto p = std::unique_ptr<PlaneIndex>(new PlaneIndex());
-    p->blob_ = data;  // blocks-offset bookkeeping for the plane cache
+
     p->meta_.encoding = static_cast<PlaneEncoding>(h.encoding);
     p->meta_.rank = h.rank;
     p->meta_.dim = h.dim;
@@ -704,25 +705,53 @@ std::unique_ptr<PlaneIndex> PlaneIndex::parse(const uint8_t* data,
     if (!in_range(h.basis_off, h.basis_bytes) ||
         !in_range(h.mean_off, h.mean_bytes) ||
         !in_range(h.codebook_off, h.codebook_bytes) ||
-        (!p->v2_ && !in_range(h.blocks_off, h.blocks_bytes)))
+        // Header-only buffers (the index reads the header pages and the
+        // blocks separately) skip the blocks/alpha range check.
+        (require_blocks && !p->v2_ && !in_range(h.blocks_off, h.blocks_bytes)))
         return nullptr;
     if (p->meta_.encoding == PlaneEncoding::U4LM_PV) {
         if (p->v2_) {
             // per-member alphas ride the leaf extents (after the blocks)
             p->alpha_ = nullptr;
         } else {
-            if (!in_range(h.alpha_off, h.alpha_bytes)) return nullptr;
+            if (require_blocks && !in_range(h.alpha_off, h.alpha_bytes)) return nullptr;
             p->alpha_ = reinterpret_cast<const uint16_t*>(data + h.alpha_off);
+            p->alpha_off_ = h.alpha_off;
         }
     } else if (h.alpha_bytes != 0) {
         return nullptr;
     }
 
-    p->basis_t_ = reinterpret_cast<const float*>(data + h.basis_off);
-    p->mean_ = reinterpret_cast<const float*>(data + h.mean_off);
-    p->codebook_ = reinterpret_cast<const float*>(data + h.codebook_off);
-    p->blocks_ = data + h.blocks_off;
+    // Own the header region: the index reads it once at open through the
+    // access layer and releases the read buffer.
+    uint64_t hdr_end = sizeof(h);
+    hdr_end = std::max(hdr_end, h.basis_off + h.basis_bytes);
+    hdr_end = std::max(hdr_end, h.mean_off + h.mean_bytes);
+    hdr_end = std::max(hdr_end, h.codebook_off + h.codebook_bytes);
+    if (hdr_end > len) return nullptr;
+    p->header_.assign(data, data + hdr_end);
+    const uint8_t* own = p->header_.data();
+    p->basis_t_ = reinterpret_cast<const float*>(own + h.basis_off);
+    p->mean_ = reinterpret_cast<const float*>(own + h.mean_off);
+    p->codebook_ = reinterpret_cast<const float*>(own + h.codebook_off);
+    p->blocks_ = data + h.blocks_off;   // valid only for a fully resident blob
+    p->blocks_off_ = h.blocks_off;
     return p;
+}
+
+bool plane_header_pages(const uint8_t* page0, uint32_t& pages_out) {
+    PlaneMeta meta;
+    uint64_t codebook_bytes = 0;
+    if (!parse_plane_header(page0, kPageSize, &meta, nullptr, &codebook_bytes))
+        return false;
+    PlaneHeaderDisk h;
+    std::memcpy(&h, page0, sizeof(h));
+    uint64_t end = sizeof(h);
+    end = std::max(end, h.basis_off + h.basis_bytes);
+    end = std::max(end, h.mean_off + h.mean_bytes);
+    end = std::max(end, h.codebook_off + h.codebook_bytes);
+    pages_out = static_cast<uint32_t>((end + kPageSize - 1) / kPageSize);
+    return true;
 }
 
 void PlaneIndex::bind(const std::vector<uint32_t>& leaf_counts) {
