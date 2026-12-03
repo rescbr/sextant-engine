@@ -774,20 +774,28 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
                          "the previous generation (not trained on this input)");
         } else {
             // Local families: raw-space centroids of every previous leaf.
-            const uint32_t nl = prev.n_leaves();
+            // One direct read per leaf (debug_decode_leaf), never one per
+            // slot: with direct I/O a per-slot decode re-reads the whole
+            // leaf extent (10M reads at 10M rows).
+            const std::vector<IVFTreeIndex::DebugLeafInfo> info = prev.debug_leaf_info();
+            const uint32_t nl = static_cast<uint32_t>(info.size());
+            uint32_t max_count = 0;
+            for (const auto& li : info) max_count = std::max(max_count, li.count);
             ctx.anchor_centroids.assign(static_cast<size_t>(nl) * ctx.dim, 0.f);
             ctx.anchor_mean.assign(ctx.dim, 0.f);
-            std::vector<float> v(ctx.dim);
+            std::vector<float> rows(static_cast<size_t>(max_count) * ctx.dim);
             double total = 0;
             for (uint32_t l = 0; l < nl; ++l) {
-                const uint32_t cnt = prev.debug_leaf_info()[l].count;
+                const uint32_t cnt = info[l].count;
                 float* c = &ctx.anchor_centroids[static_cast<size_t>(l) * ctx.dim];
-                for (uint32_t s = 0; s < cnt; ++s) {
-                    if (!prev.debug_decode_leaf_slot(l, s, v.data()))
-                        throw Error(ErrorCode::CorruptIndex, "anchor: decode failed");
-                    for (uint32_t d = 0; d < ctx.dim; ++d) c[d] += v[d];
-                }
                 if (cnt) {
+                    const uint32_t n = prev.debug_decode_leaf(l, rows.data());
+                    if (n != cnt)
+                        throw Error(ErrorCode::CorruptIndex, "anchor: decode failed");
+                    for (uint32_t s = 0; s < cnt; ++s) {
+                        const float* v = &rows[static_cast<size_t>(s) * ctx.dim];
+                        for (uint32_t d = 0; d < ctx.dim; ++d) c[d] += v[d];
+                    }
                     for (uint32_t d = 0; d < ctx.dim; ++d) {
                         c[d] /= static_cast<float>(cnt);
                         ctx.anchor_mean[d] += c[d] * static_cast<float>(cnt);

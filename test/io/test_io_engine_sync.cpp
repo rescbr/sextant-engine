@@ -332,7 +332,9 @@ TEST(IoEngineSync, ThreadsAreIndependentGroups) {
     }
     for (auto& th : threads) th.join();
     EXPECT_EQ(0, bad.load());
-    EXPECT_LE(4u, e->stats().in_flight_max);   // never more than the threads
+    // Upper bound only: four threads can never have more than four reads in
+    // flight. Whether they overlap at all is timing, so no lower bound.
+    EXPECT_GE(4u, e->stats().in_flight_max);
     EXPECT_EQ(0u, e->stats().in_flight_now);
     ::unlink(path.c_str());
 }
