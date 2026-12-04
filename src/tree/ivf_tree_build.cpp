@@ -16,6 +16,7 @@
 #include "sextant/engine_trace.hpp"
 #include "sextant/vector_source.hpp"
 #include "quant/scalar_lloydmax_quantizer.hpp"  // MarginalHistogram
+#include "quant/moment_accumulator.hpp"
 #include "sextant/filter_column_data.hpp"
 #include "sextant/phase_timer.hpp"
 
@@ -326,7 +327,10 @@ void init_carry_state(TreeBuildContext& ctx) {
     const auto bad = [](const std::string& why) {
         throw Error(ErrorCode::InvalidParam, "--carry-routing: " + why);
     };
-    if (cfg.anchor_quantizers != cfg.carry_routing)
+    // With --anchor-quantizers the grid is carried too, so it must be the
+    // same tree; without it the grid is (re)fitted on this build and only
+    // the routing state is carried (D.7: refit + one-shot re-encode).
+    if (cfg.anchor_quantizers && cfg.anchor_quantizers != cfg.carry_routing)
         bad("the previous tree must be the one named by --anchor-quantizers "
             "(the quantizer grid is carried too)");
     if (cfg.carry_pca && !cfg.carry_centroids)
@@ -644,7 +648,11 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
             plane_sample.resize(size_t(train_n) * dim);
         uint64_t seen = 0;
         std::mt19937_64 rng(42);
+        const uint32_t moment_threads =
+            cfg.num_threads ? cfg.num_threads : std::thread::hardware_concurrency();
         while (ctx.source.next(chunk)) {
+            if (cfg.moments_out)
+                cfg.moments_out->add_block(chunk.vectors, chunk.count, moment_threads);
             for (uint32_t i = 0; i < chunk.count; ++i) {
                 const float* v = chunk.vectors + size_t(i) * dim;
                 if (want_hist) {
@@ -846,6 +854,15 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
                     rotation.begin());
         spdlog::info("[sextant] carry: PCA basis carried from the previous "
                      "generation ({} dims, not refit)", pca_dims);
+    } else if (cfg.moments_in && !cfg.moments_in->empty()) {
+        // Moments PCA: cov = Σxxᵀ/n − μμᵀ of ORIGINALS → exact Jacobi.
+        std::vector<double> sxx;
+        cfg.moments_in->sum_xx(sxx);
+        rotation = compute_pca_rotation_from_moments(
+            cfg.moments_in->sum_x(), sxx.data(), cfg.moments_in->n(), dim, &eigvals);
+        spdlog::info("[sextant] build_streaming_pca: PCA basis from moments of "
+                     "{} original rows (not from the 20k sample)",
+                     cfg.moments_in->n());
     } else if (ctx.pca_disabled) {
         // Identity rotation: k-means works in centered full-dim space
         // (equivalent to raw-space k-means); no eigendecomposition, no
@@ -873,6 +890,10 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
         for (uint16_t d = 0; d < dim; ++d)
             mean[d] += sample[i * dim + d];
     for (uint16_t d = 0; d < dim; ++d) mean[d] /= train_n;
+    if (!carry && cfg.moments_in && !cfg.moments_in->empty()) {
+        const std::vector<double> mmean = cfg.moments_in->mean();
+        for (uint16_t d = 0; d < dim; ++d) mean[d] = mmean[d];
+    }
 
     std::vector<float> mean_proj(pca_dims);
     if (carry && carry->pca) {
@@ -886,13 +907,31 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
     }
 
     double var_explained = 0.0, var_total = 0.0;
-    if (!ctx.pca_disabled && !eigvals.empty()) {  // no eigenvalues on a carried basis
-        for (uint16_t i = 0; i < dim; ++i) var_total += eigvals[i];
-        for (uint32_t k = 0; k < pca_dims; ++k) var_explained += eigvals[k];
+    if (!ctx.pca_disabled) {
+        // Honest share: variance of the training sample's projections on the
+        // kept basis rows over the sample's total (centered) variance. Not
+        // from `eigvals`: the randomized sample fit's values are not on the
+        // covariance's scale and its tail is unknown, and a carried basis has
+        // none at all. O(train_n · pca_dims · dim), ~0.1 s at 20k × 32 × 768.
+        std::vector<double> var_k(pca_dims, 0.0);
+        for (uint32_t i = 0; i < train_n; ++i) {
+            const float* x = &sample[size_t(i) * dim];
+            for (uint32_t k = 0; k < pca_dims; ++k) {
+                const float* r = &rotation[size_t(k) * dim];
+                double acc = 0.0;
+                for (uint32_t d = 0; d < dim; ++d) acc += r[d] * (double(x[d]) - mean[d]);
+                var_k[k] += acc * acc;
+            }
+            for (uint32_t d = 0; d < dim; ++d) {
+                const double xc = double(x[d]) - mean[d];
+                var_total += xc * xc;
+            }
+        }
+        for (double v : var_k) var_explained += v;
         spdlog::info("[sextant] build_streaming_pca: PCA {}→{} dims, "
                      "variance explained: {:.1f}% in {:.2f}s",
                      dim, pca_dims,
-                     100.0 * var_explained / std::max(var_total, 1.0),
+                     var_total > 0 ? 100.0 * var_explained / var_total : 0.0,
                      std::chrono::duration<double>(
                          std::chrono::steady_clock::now() - t_pca).count());
     }

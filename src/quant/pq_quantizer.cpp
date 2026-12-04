@@ -716,6 +716,39 @@ std::vector<float> compute_pca_rotation_public(const float* samples, uint64_t n,
     return rotation;
 }
 
+std::vector<float> compute_pca_rotation_from_moments(const double* sum_x,
+                                                     const double* sum_xx,
+                                                     uint64_t n, uint32_t dim,
+                                                     std::vector<double>* eigvals_out) {
+    if (n < 2 || dim == 0) return {};
+    // cov = Σxxᵀ/n − μμᵀ (`sum_xx` full symmetric), then the exact Jacobi
+    // eigendecomposition — the same rotation layout as the sample fit above
+    // (row r = eigenvector r, rows sorted by descending eigenvalue).
+    std::vector<double> cov(size_t(dim) * dim);
+    const double inv_n = 1.0 / static_cast<double>(n);
+    for (uint32_t a = 0; a < dim; ++a) {
+        const double ma = sum_x[a] * inv_n;
+        for (uint32_t b = 0; b < dim; ++b)
+            cov[size_t(a) * dim + b] =
+                sum_xx[size_t(a) * dim + b] * inv_n - ma * (sum_x[b] * inv_n);
+    }
+    std::vector<double> eigvals, eigvecs;
+    jacobi_eigen(cov, dim, eigvals, &eigvecs);
+    std::vector<uint32_t> order(dim);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(),
+              [&](uint32_t a, uint32_t b) { return eigvals[a] > eigvals[b]; });
+    if (eigvals_out) {
+        eigvals_out->resize(dim);
+        for (uint32_t i = 0; i < dim; ++i) (*eigvals_out)[i] = eigvals[order[i]];
+    }
+    std::vector<float> rotation(size_t(dim) * dim);
+    for (uint32_t r = 0; r < dim; ++r)
+        for (uint32_t c = 0; c < dim; ++c)
+            rotation[r * dim + c] = static_cast<float>(eigvecs[c * dim + order[r]]);
+    return rotation;
+}
+
 
 // ---------------------------------------------------------------------------
 // Construction

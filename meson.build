@@ -250,6 +250,8 @@ engine_sources = [
     'src/quant/anisotropic_pq_quantizer.cpp',
     'src/quant/product_residual_quantizer.cpp',
     'src/quant/scalar_lloydmax_quantizer.cpp',
+    'src/quant/moment_accumulator.cpp',
+    'src/quant/histogram_accumulator.cpp',
     # Flat/Vamana stack removed for v1 (tag `vamana-eol`). The shared
     # helpers that the tree stack uses remain below.
     'src/engine/manifest_io.cpp',

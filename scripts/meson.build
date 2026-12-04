@@ -180,6 +180,33 @@ spike_decoded_ceiling = executable('spike_decoded_ceiling',
     install: false,
 )
 
+# D.9: bytes/recall frontier of scalar codes below 384 B (dim subset x bits).
+spike_frontier = executable('spike_frontier',
+    'spike_frontier.cpp',
+    dependencies: sextant_dep,
+    install: false,
+)
+
+# D.7: adaptation from original-domain statistics (histograms + drift test,
+# single grid + one-shot re-encode vs cohorts) and the moments-PCA check.
+spike_adapt = executable('spike_adapt',
+    'spike_adapt.cpp',
+    dependencies: sextant_dep,
+    install: false,
+)
+
+hist_merge = executable('hist_merge',
+    'hist_merge.cpp',
+    dependencies: sextant_dep,
+    install: false,
+)
+
+spike_moments_pca = executable('spike_moments_pca',
+    'spike_moments_pca.cpp',
+    dependencies: sextant_dep,
+    install: false,
+)
+
 sched_transition = executable('sched_transition',
     'sched_transition.cpp',
     include_directories: [engine_inc, src_inc, third_party_inc],

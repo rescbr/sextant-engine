@@ -31,6 +31,7 @@
 #include "tree/leaf_coder.hpp"
 #include "tree/leaf_extent_cache.hpp"
 #include "tree/cardinality.hpp"  // CardinalityTable (Phase D selectivity estimation)
+#include "quant/moment_accumulator.hpp"  // (n, Σx, Σxxᵀ) of originals
 #include <sextant/column_data.hpp>
 #include "sextant/config.hpp"
 #include "sextant/types.hpp"
@@ -214,6 +215,15 @@ public:
             std::vector<uint64_t>* sample = nullptr;  // dim × bins, sample
         };
         std::vector<HistSink>* hist_sinks = nullptr;
+
+        // Moments `(n, Σx, Σxxᵀ)` of the build input (quantization-base
+        // §B.3 / D.7), per index. `moments_out` (owned by the caller; null =
+        // off) is filled in the SAME streaming pass as the training sample.
+        // `moments_in` (owned by the caller; null = off): take the routing
+        // PCA basis and mean from these moments instead of the 20k sample
+        // (`--pca-from-moments`).
+        MomentAccumulator* moments_out = nullptr;
+        const MomentAccumulator* moments_in = nullptr;
         Schema filter_schema;        // empty = no filter columns (today's behavior)
 
         /// Filter column data (Phase C). When non-empty, filter column values

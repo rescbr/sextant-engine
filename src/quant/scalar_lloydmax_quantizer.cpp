@@ -14,9 +14,13 @@ namespace sextant {
 ScalarLloydMaxQuantizer::ScalarLloydMaxQuantizer(MetricKind metric, Dim dim,
                                                    uint8_t bits)
     : metric_(metric), dim_(dim), bits_(bits), K_(1u << bits) {
-    if (bits_ != 4 && bits_ != 8) {
+    // Bits outside {4, 8} have no scan kernel and no on-disk blob: they are
+    // usable for training and table lookup only (encode/decode/serialize
+    // reject them) — the bytes/frontier spike fits 2/3/5/6-bit grids this way.
+    if (bits_ < 2 || bits_ > 8) {
         throw Error(ErrorCode::InvalidParam,
-                    "ScalarLloydMaxQuantizer: bits must be 4 or 8");
+                    "ScalarLloydMaxQuantizer: bits must be in [2, 8] "
+                    "(only 4 and 8 are storable/scannable)");
     }
     levels_.resize(static_cast<size_t>(dim_) * K_);
     bounds_.resize(static_cast<size_t>(dim_) * (K_ - 1));
@@ -558,7 +562,12 @@ void ScalarLloydMaxQuantizer::compute_bounds_() {
 // ---------------------------------------------------------------------------
 
 void ScalarLloydMaxQuantizer::encode(const float* vec, uint8_t* code_out) const {
-    // For each dim, binary-search the nearest level, pack the index.
+    // For each dim, assign to nearest level → pack nibbles.
+    if (bits_ != 4 && bits_ != 8) {
+        throw Error(ErrorCode::InvalidParam,
+                    "ScalarLloydMaxQuantizer::encode: bits must be 4 or 8 "
+                    "(other bit widths are training-only)");
+    }
     if (bits_ == 4) {
         // 4-bit: pack 2 codes per byte.
         for (uint32_t d = 0; d < dim_; d += 2) {
@@ -588,6 +597,11 @@ void ScalarLloydMaxQuantizer::encode(const float* vec, uint8_t* code_out) const 
 }
 
 void ScalarLloydMaxQuantizer::decode(const uint8_t* code, float* vec_out) const {
+    if (bits_ != 4 && bits_ != 8) {
+        throw Error(ErrorCode::InvalidParam,
+                    "ScalarLloydMaxQuantizer::decode: bits must be 4 or 8 "
+                    "(other bit widths are training-only)");
+    }
     if (bits_ == 4) {
         for (uint32_t d = 0; d < dim_; d += 2) {
             uint8_t byte = code[d / 2];
@@ -686,6 +700,11 @@ float ScalarLloydMaxQuantizer::lut_distance(const uint8_t* code,
 static constexpr uint32_t kScalarLloydMaxMagic = 0x534C4D58;  // "SLMX"
 
 void ScalarLloydMaxQuantizer::serialize(std::vector<uint8_t>& out) const {
+    if (bits_ != 4 && bits_ != 8) {
+        throw Error(ErrorCode::InvalidParam,
+                    "ScalarLloydMaxQuantizer::serialize: bits must be 4 or 8 "
+                    "(other bit widths are training-only)");
+    }
     const size_t header = 4 + 1 + 1 + 4;
     const size_t levels_bytes = levels_.size() * sizeof(float);
     // Trailing tail: [mode byte] (+ for mode 2: f[K] + steps[dim] floats).

@@ -18,6 +18,9 @@
 
 #include "fbin_source.hpp"
 #include "quant/scalar_lloydmax_quantizer.hpp"
+#include "quant/moment_accumulator.hpp"
+#include "quant/histogram_accumulator.hpp"
+#include "quant/pq_quantizer.hpp"
 #include "tree/coders/coder_factory.hpp"
 #include "sextant/config.hpp"
 #include "sextant/engine_trace.hpp"
@@ -746,6 +749,305 @@ TEST(ScalarHistogramFit, CoderDispatchAndInputValidation) {
         EXPECT_FALSE(std::isnan(q.levels()[i]));
         EXPECT_FALSE(std::isinf(q.levels()[i]));
     }
+}
+
+// (n, Σx, Σxxᵀ) of originals + the PCA basis derived from them (D.7 /
+// §B.3 carried state). Reference = the plain scalar double loops.
+TEST(MomentAccumulator, MatchesScalarReferenceAndIsReversible) {
+    const uint64_t n = 300;
+    const uint32_t dim = 12;
+    const auto data = mixed_data(n, dim, 11);
+    std::vector<double> rsx(dim, 0.0), rsxx(size_t(dim) * dim, 0.0);
+    for (uint64_t i = 0; i < n; ++i)
+        for (uint32_t a = 0; a < dim; ++a) {
+            rsx[a] += data[i * dim + a];
+            for (uint32_t b = 0; b < dim; ++b)
+                rsxx[a * dim + b] += double(data[i * dim + a]) * data[i * dim + b];
+        }
+
+    sextant::MomentAccumulator acc(dim);
+    for (uint64_t i = 0; i < n; ++i) acc.add(&data[i * dim]);
+    ASSERT_EQ(acc.n(), n);
+    std::vector<double> sxx;
+    acc.sum_xx(sxx);
+    for (uint32_t a = 0; a < dim; ++a) {
+        EXPECT_NEAR(acc.sum_x()[a], rsx[a], 1e-9 * (1.0 + std::fabs(rsx[a])));
+        for (uint32_t b = 0; b < dim; ++b)
+            EXPECT_NEAR(sxx[a * dim + b], rsxx[a * dim + b],
+                        1e-9 * (1.0 + std::fabs(rsxx[a * dim + b])));
+    }
+    const auto cov = acc.covariance();
+    const double mu_a = rsx[3] / double(n), mu_b = rsx[7] / double(n);
+    EXPECT_NEAR(cov[3 * dim + 7], rsxx[3 * dim + 7] / double(n) - mu_a * mu_b, 1e-12);
+    EXPECT_NEAR(acc.mean()[5], rsx[5] / double(n), 1e-12);
+
+    // Reversible: add then subtract a row = never added (fp64 rounding only).
+    const auto before = cov;
+    std::vector<float> row(dim);
+    std::mt19937 rng(5);
+    std::normal_distribution<float> g(0.f, 1.f);
+    for (auto& v : row) v = g(rng);
+    acc.add(row.data());
+    acc.subtract(row.data());
+    ASSERT_EQ(acc.n(), n);
+    const auto after = acc.covariance();
+    for (size_t i = 0; i < before.size(); ++i) EXPECT_NEAR(after[i], before[i], 1e-12);
+
+    // Threaded block == serial; merge is additive and order-independent.
+    sextant::MomentAccumulator par(dim);
+    par.add_block(data.data(), n, 4);
+    const auto pcov = par.covariance();
+    for (size_t i = 0; i < pcov.size(); ++i) EXPECT_NEAR(pcov[i], before[i], 1e-10);
+    sextant::MomentAccumulator h1(dim), h2(dim);
+    for (uint64_t i = 0; i < n / 2; ++i) h1.add(&data[i * dim]);
+    for (uint64_t i = n / 2; i < n; ++i) h2.add(&data[i * dim]);
+    h1.merge(h2);
+    const auto mcov = h1.covariance();
+    for (size_t i = 0; i < mcov.size(); ++i) EXPECT_NEAR(mcov[i], before[i], 1e-12);
+    sextant::MomentAccumulator other(dim + 1);
+    EXPECT_THROW(h1.merge(other), Error);
+
+    // SQMM v1 round trip.
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              "sextant_moments_test.sqmm").string();
+    acc.save(path);
+    const auto loaded = sextant::MomentAccumulator::load(path);
+    ASSERT_EQ(loaded.n(), n);
+    ASSERT_EQ(loaded.dim(), dim);
+    const auto lcov = loaded.covariance();
+    // (`before` is the post add/subtract covariance: same up to fp64 rounding)
+    for (size_t i = 0; i < lcov.size(); ++i) EXPECT_NEAR(lcov[i], before[i], 1e-16);
+    std::filesystem::remove(path);
+    EXPECT_THROW(acc.save("/nonexistent-dir/x.sqmm"), Error);
+
+    // PCA from moments: R C Rᵀ is diagonal with the eigenvalues (desc),
+    // rows orthonormal.
+    std::vector<double> eig;
+    const auto R = sextant::compute_pca_rotation_from_moments(
+        acc.sum_x(), sxx.data(), acc.n(), dim, &eig);
+    ASSERT_EQ(R.size(), size_t(dim) * dim);
+    ASSERT_EQ(eig.size(), dim);
+    for (uint32_t i = 1; i < dim; ++i) EXPECT_GE(eig[i - 1], eig[i]);
+    for (uint32_t r = 0; r < dim; ++r)
+        for (uint32_t c = 0; c < dim; ++c) {
+            // (R C) row r · R row c
+            double v = 0.0;
+            for (uint32_t a = 0; a < dim; ++a) {
+                double rc = 0.0;
+                for (uint32_t b = 0; b < dim; ++b) rc += R[r * dim + b] * before[a * dim + b];
+                v += rc * R[c * dim + a];
+            }
+            EXPECT_NEAR(v, r == c ? eig[r] : 0.0, 1e-6);
+        }
+    // ...and the diagonal equals the eigenvalues of the sample covariance.
+    double trace = 0.0;
+    for (uint32_t a = 0; a < dim; ++a) trace += before[a * dim + a];
+    double esum = 0.0;
+    for (double e : eig) esum += e;
+    EXPECT_NEAR(esum, trace, 1e-9);
+    EXPECT_TRUE(sextant::compute_pca_rotation_from_moments(nullptr, nullptr, 1, dim).empty());
+    EXPECT_THROW(sextant::MomentAccumulator::load(path), Error) << "removed above";
+}
+
+// Bit widths outside {4, 8} exist for the bytes/frontier spike only: the
+// fits and the level/bounds tables are usable, codes are not.
+TEST(ScalarBits, NonStorageWidthsAreTrainingOnly) {
+    const uint32_t dim = 6;
+    for (uint8_t bits = 2; bits <= 8; ++bits) {
+        ScalarLloydMaxQuantizer q(MetricKind::L2Sq, dim, bits);
+        EXPECT_EQ(q.K(), 1u << bits);
+        EXPECT_NO_THROW(q.train_uniform(mixed_data(400, dim, bits).data(), 400));
+        EXPECT_EQ(q.bounds() != nullptr, true);
+    }
+    const auto data = mixed_data(400, dim, 3);
+    ScalarLloydMaxQuantizer q5(MetricKind::L2Sq, dim, 5);
+    q5.train_shape(data.data(), 400);
+    // 31 monotone levels per dim.
+    for (uint32_t d = 0; d < dim; ++d)
+        for (uint32_t k = 1; k < 32; ++k)
+            EXPECT_GE(q5.levels()[d * 32 + k], q5.levels()[d * 32 + k - 1]);
+    std::vector<uint8_t> code(64);
+    std::vector<float> out(dim);
+    EXPECT_THROW(q5.encode(data.data(), code.data()), Error);
+    EXPECT_THROW(q5.decode(code.data(), out.data()), Error);
+    std::vector<uint8_t> blob;
+    EXPECT_THROW(q5.serialize(blob), Error);
+    EXPECT_THROW(ScalarLloydMaxQuantizer(MetricKind::L2Sq, dim, 1), Error);
+    EXPECT_THROW(ScalarLloydMaxQuantizer(MetricKind::L2Sq, dim, 9), Error);
+    // The storable widths are untouched.
+    ScalarLloydMaxQuantizer q4(MetricKind::L2Sq, dim, 4);
+    q4.train_shape(data.data(), 400);
+    q4.encode(data.data(), code.data());
+    q4.decode(code.data(), out.data());
+    EXPECT_EQ(q4.code_size(), dim / 2);
+}
+
+// Reversible per-dim histograms + the QuantTree-style drift test (D.7).
+TEST(HistogramAccumulator, ReversibleAndFeedsTheGridFit) {
+    const uint64_t n = 2000;
+    const uint32_t dim = 5, bins = 64;
+    const auto data = mixed_data(n, dim, 21);
+    sextant::HistogramAccumulator h =
+        sextant::HistogramAccumulator::fitted(data.data(), n, dim, bins, 4);
+    ASSERT_EQ(h.total(), int64_t(n));
+    // Scalar reference.
+    for (uint32_t d = 0; d < dim; ++d) {
+        int64_t sum = 0;
+        for (uint32_t b = 0; b < bins; ++b) sum += h.count(d, b);
+        EXPECT_EQ(sum, int64_t(n));
+    }
+    // Edges are the exact [min, max].
+    for (uint32_t d = 0; d < dim; ++d) {
+        float lo = data[d], hi = data[d];
+        for (uint64_t i = 1; i < n; ++i) {
+            lo = std::min(lo, data[i * dim + d]);
+            hi = std::max(hi, data[i * dim + d]);
+        }
+        EXPECT_EQ(h.edges()[2 * d], lo);
+        EXPECT_EQ(h.edges()[2 * d + 1], hi);
+    }
+    // Subtract half the rows: the rest, exactly.
+    h.subtract_block(data.data(), n / 2, 3);
+    EXPECT_EQ(h.total(), int64_t(n - n / 2));
+    for (uint32_t d = 0; d < dim; ++d) {
+        int64_t sum = 0;
+        for (uint32_t b = 0; b < bins; ++b) sum += h.count(d, b);
+        EXPECT_EQ(sum, int64_t(n - n / 2));
+    }
+    // Merge = add; mismatched edges refuse.
+    auto h2 = sextant::HistogramAccumulator::fitted(data.data(), n, dim, bins, 1);
+    auto h3 = h2;
+    h2.merge(h);
+    EXPECT_EQ(h2.total(), int64_t(2 * n - n / 2));
+    auto other = sextant::HistogramAccumulator::fitted(data.data(), n / 3, dim, bins);
+    EXPECT_THROW(h2.merge(other), Error);
+
+    // The view drives the histogram fit like --hist-out's file would.
+    const auto view = h3.to_marginal();
+    ASSERT_EQ(view.dim, dim);
+    ASSERT_EQ(view.bins, bins);
+    uint64_t tot = 0;
+    for (size_t i = 0; i < size_t(dim) * bins; ++i) tot += view.counts[i];
+    EXPECT_EQ(tot, n * dim);
+    ScalarLloydMaxQuantizer qa(MetricKind::L2Sq, dim, 4), qb(MetricKind::L2Sq, dim, 4);
+    qa.train_from_histogram(view);
+    qb.train(data.data(), n);
+    // 64 uniform bins on heavy-tailed marginals: levels agree to a fraction
+    // of the dim's range, and never NaN.
+    for (uint32_t d = 0; d < dim; ++d) {
+        const float range = h3.edges()[2 * d + 1] - h3.edges()[2 * d];
+        for (uint32_t k = 0; k < qa.K(); ++k) {
+            const float la = qa.levels()[d * qa.K() + k];
+            EXPECT_FALSE(std::isnan(la));
+            EXPECT_NEAR(la, qb.levels()[d * qa.K() + k], 0.1f * range);
+        }
+    }
+    // Negative bin -> refused view; SQGH round trip; copy-construct.
+    h3.subtract_block(data.data(), n, 2);
+    EXPECT_EQ(h3.total(), 0);
+    h3.subtract(data.data());
+    EXPECT_THROW(h3.to_marginal(), Error);
+    h3.add(data.data());
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              "sextant_hist_test.sqgh").string();
+    h3.save(path);
+    const auto loaded = sextant::HistogramAccumulator::load(path);
+    std::filesystem::remove(path);
+    ASSERT_EQ(loaded.dim(), dim);
+    ASSERT_EQ(loaded.bins(), bins);
+    EXPECT_EQ(loaded.total(), 0);
+    for (uint32_t d = 0; d < dim; ++d)
+        for (uint32_t b = 0; b < bins; ++b) EXPECT_EQ(loaded.count(d, b), h3.count(d, b));
+    sextant::HistogramAccumulator fresh(dim, bins);
+    EXPECT_THROW(fresh.add(data.data()), Error);
+    fresh.copy_edges_of(h3);
+    fresh.add(data.data());
+    EXPECT_EQ(fresh.total(), 1);
+    EXPECT_THROW(sextant::HistogramAccumulator::load(path), Error);
+    EXPECT_THROW(sextant::HistogramAccumulator(dim, 1), Error);
+
+    // Constructing from a marginal: rows, not rows × dims.
+    const sextant::HistogramAccumulator from_view(h2.to_marginal());
+    EXPECT_EQ(from_view.total(), int64_t(2 * n - n / 2));
+    for (uint32_t d = 0; d < dim; ++d)
+        for (uint32_t b = 0; b < bins; ++b) EXPECT_EQ(from_view.count(d, b), h2.count(d, b));
+
+    // Grid cost from the histogram alone (piecewise-uniform model) against
+    // the empirical error of really encoding the rows with that grid.
+    const auto gv = h2.to_marginal();
+    auto g = std::make_unique<ScalarLloydMaxQuantizer>(MetricKind::L2Sq, dim, 4);
+    g->train_shape_from_histogram(gv);
+    const double model = sextant::expected_distortion(*g, gv);
+    double emp = 0.0;
+    for (uint64_t i = 0; i < n; ++i)
+        for (uint32_t d = 0; d < dim; ++d) {
+            const float* bd = g->bounds() + d * (g->K() - 1);
+            const uint32_t idx = uint32_t(std::upper_bound(bd, bd + g->K() - 1, data[i * dim + d]) - bd);
+            const double e = double(data[i * dim + d]) - g->levels()[d * g->K() + idx];
+            emp += e * e;
+        }
+    emp /= double(n) * dim;
+    EXPECT_GT(model, 0.0);
+    EXPECT_NEAR(model / emp, 1.0, 0.25);
+    auto badg = std::make_unique<ScalarLloydMaxQuantizer>(MetricKind::L2Sq, dim + 1, 4);
+    EXPECT_THROW(sextant::expected_distortion(*badg, gv), Error);
+}
+
+TEST(DriftScore, StationaryDoesNotFireAndShiftDoes) {
+    // Two independent halves of ONE stationary stream vs a shifted stream.
+    const uint64_t n = 20000;
+    const uint32_t dim = 6, bins = 32;
+    const auto ref_rows = mixed_data(n, dim, 31);
+    const auto same_rows = mixed_data(n, dim, 32);  // same generator, other seed
+    auto shifted_rows = mixed_data(n, dim, 33);
+    // Shift dims 0..2 by +0.5 sigma-ish and dim 3 by a scale change; leave 4, 5.
+    for (uint64_t i = 0; i < n; ++i) {
+        shifted_rows[i * dim + 0] += 0.5f;
+        shifted_rows[i * dim + 1] -= 0.5f;
+        shifted_rows[i * dim + 3] *= 1.5f;
+    }
+    const auto ref = sextant::HistogramAccumulator::fitted(ref_rows.data(), n, dim, 256, 4);
+    auto binned = [&](const std::vector<float>& rows) {
+        sextant::HistogramAccumulator h(dim, 256);
+        h.copy_edges_of(ref);
+        h.add_block(rows.data(), n, 4);
+        return h;
+    };
+    const auto same = binned(same_rows), shifted = binned(shifted_rows);
+    const auto quiet = sextant::drift_score(ref.to_marginal(), same.to_marginal(), bins, 64, 7);
+    EXPECT_EQ(quiet.dims_tested, dim);
+    EXPECT_EQ(quiet.df, uint64_t(dim) * (bins - 1));
+    EXPECT_GT(quiet.threshold, 0.0);
+    // The calibration reproduces the stationary statistic: same-size
+    // samples give a null mean near 2·df (edge-estimation noise included),
+    // and the quiet χ² sits inside the null's range.
+    EXPECT_GT(quiet.null_mean / double(quiet.df), 1.3);
+    EXPECT_LT(quiet.null_mean / double(quiet.df), 2.5);
+    EXPECT_LT(std::fabs(quiet.z), 4.0) << "z=" << quiet.z;
+    EXPECT_FALSE(quiet.fired) << "chi2=" << quiet.chi2 << " thr=" << quiet.threshold;
+    EXPECT_LT(quiet.z, 6.0);
+    const auto alarm = sextant::drift_score(ref.to_marginal(), shifted.to_marginal(), bins, 64, 7);
+    EXPECT_TRUE(alarm.fired) << "chi2=" << alarm.chi2 << " thr=" << alarm.threshold;
+    EXPECT_GT(alarm.z, 20.0);
+    // Deterministic across thread counts and runs.
+    const auto again = sextant::drift_score(ref.to_marginal(), shifted.to_marginal(), bins, 64, 7);
+    EXPECT_DOUBLE_EQ(again.chi2, alarm.chi2);
+    EXPECT_DOUBLE_EQ(again.threshold, alarm.threshold);
+    // A constant reference dim is skipped.
+    auto cref = ref;
+    const auto cview = cref.to_marginal();
+    std::vector<float> edges(cview.edges, cview.edges + size_t(dim) * 2);
+    std::vector<uint64_t> counts(cview.counts, cview.counts + size_t(dim) * 256);
+    edges[2 * 4 + 1] = edges[2 * 4];
+    for (uint32_t b = 1; b < 256; ++b) counts[4 * 256 + b] = 0;
+    counts[4 * 256] = n;
+    const MarginalHistogram flat{dim, 256, edges.data(), counts.data()};
+    const auto skipped = sextant::drift_score(flat, shifted.to_marginal(), bins, 8, 1);
+    EXPECT_EQ(skipped.dims_tested, dim - 1);
+    EXPECT_THROW(sextant::drift_score(flat, shifted.to_marginal(), 1, 8, 1), Error);
+    MarginalHistogram bad = shifted.to_marginal();
+    bad.dim = dim + 1;
+    EXPECT_THROW(sextant::drift_score(flat, bad, bins, 8, 1), Error);
 }
 
 }  // namespace

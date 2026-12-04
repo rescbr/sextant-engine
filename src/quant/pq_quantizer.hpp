@@ -20,6 +20,16 @@ std::vector<float> compute_pca_rotation_public(const float* samples, uint64_t n,
                                                 uint32_t dim,
                                                 std::vector<double>* eigvals_out = nullptr);
 
+/// PCA rotation from `(n, Σx, Σxxᵀ)` of ORIGINAL vectors (fp64; `sum_xx` is
+/// the full symmetric dim × dim matrix, as `MomentAccumulator::sum_xx`
+/// expands it). cov = Σxxᵀ/n − μμᵀ → exact Jacobi eigendecomposition; same
+/// row layout as `compute_pca_rotation_public`, with all dim eigenvalues.
+/// On failure (n < 2, dim == 0) returns an empty vector.
+std::vector<float> compute_pca_rotation_from_moments(const double* sum_x,
+                                                     const double* sum_xx,
+                                                     uint64_t n, uint32_t dim,
+                                                     std::vector<double>* eigvals_out = nullptr);
+
 class PqQuantizer {
 public:
     PqQuantizer(MetricKind metric, Dim dim, uint16_t m, uint8_t bits = 8,

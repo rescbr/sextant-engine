@@ -35,6 +35,7 @@
 #include "tree/filter_data_io.hpp"
 
 #include "quant/pq_quantizer.hpp"
+#include "quant/moment_accumulator.hpp"
 #include "simd_kernels.hpp"
 
 #include <cmdline/cmdline.h>
@@ -225,6 +226,14 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
          "Gate-0c: fit the global quantizer (scalar_lloydmax / scalar_shape) "
          "from an SQHG marginal histogram of ORIGINAL values instead of the "
          "20k training sample. Clustering, PCA and codes still use --input.", false, "");
+    p.add<std::string>("moments-out", 0,
+         "also write (n, sum x, sum xx^T) of the build input (fp64, SQMM v1; "
+         "per index) — the reversible statistics behind a PCA refit from "
+         "originals. Taken in the same pass as the training sample.", false, "");
+    p.add<std::string>("pca-from-moments", 0,
+         "take the routing PCA basis and mean from an SQMM moments file of "
+         "ORIGINALS (cov = sum xx^T/n - mu mu^T, exact Jacobi) instead of the "
+         "20k sample. Mutually exclusive with --carry-pca.", false, "");
     p.add<uint32_t>("k-root", 0, "Root branching factor (0=auto)", false, 0);
     p.add<uint32_t>("leaf-capacity", 0, "Max vectors per leaf", false, 5000);
     p.add<uint64_t>("stage-budget-mb", 0,
@@ -432,6 +441,7 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
     cfg.params.quantizer_type = p.get<std::string>("quantizer");
     // Gate-0b anchoring: open the previous tree; it must outlive the build.
     std::unique_ptr<tree::IVFTreeIndex> anchor_idx;
+    std::unique_ptr<tree::IVFTreeIndex> carry_idx;  // carry source without --anchor-quantizers
     io::ZfsIoStats zfs_before{};
     const io::IoConfig io_cfg = io_config_from_cli(p);
     {
@@ -449,13 +459,21 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
         const std::string cp = p.get<std::string>("carry-routing");
         if (!cp.empty()) {
             const std::string ap = p.get<std::string>("anchor-quantizers");
-            if (ap.empty() || cp != ap)
+            if (ap.empty()) {
+                // Routing carried, grid (re)fitted on this build: the previous
+                // tree is only the routing source (D.7 refit + one-shot
+                // re-encode of every row).
+                carry_idx = tree::IVFTreeIndex::open(cp, 0, 1, 0, false, &io_cfg);
+                cfg.carry_routing = carry_idx.get();
+            } else if (cp != ap) {
                 throw Error(ErrorCode::InvalidParam,
                             "build-tree: --carry-routing must name the same tree "
                             "as --anchor-quantizers (got '" + cp + "' vs '" + ap +
                             "'): the quantizer grid is carried together with the "
                             "routing state");
-            cfg.carry_routing = anchor_idx.get();
+            }
+            if (cp == ap)
+                cfg.carry_routing = anchor_idx.get();
             cfg.carry_membership = p.exist("carry-membership");
             cfg.carry_centroids = p.exist("carry-centroids") || cfg.carry_membership;
             cfg.carry_pca = p.exist("carry-pca") || cfg.carry_membership;
@@ -625,6 +643,37 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
                          "RECONSTRUCTIONS, not originals\n";
     }
 
+    // Moments of originals: --moments-out accumulates in the sample pass;
+    // --pca-from-moments loads a file written by it. Both bound to the
+    // source's dimension once the source exists (the lambda below).
+    const std::string moments_out_path = p.get<std::string>("moments-out");
+    const std::string moments_in_path = p.get<std::string>("pca-from-moments");
+    if (!moments_in_path.empty() && cfg.carry_pca) {
+        std::cerr << "build-tree: --pca-from-moments takes the basis from the "
+                     "moments; it cannot be combined with --carry-pca\n";
+        return 1;
+    }
+    std::unique_ptr<MomentAccumulator> moments_acc;
+    std::unique_ptr<MomentAccumulator> moments_in;
+    if (!moments_in_path.empty()) {
+        moments_in = std::make_unique<MomentAccumulator>(
+            MomentAccumulator::load(moments_in_path));
+        cfg.moments_in = moments_in.get();
+    }
+    auto attach_moments = [&](const VectorSource& source) {
+        if (!moments_out_path.empty()) {
+            moments_acc = std::make_unique<MomentAccumulator>(source.dim());
+            cfg.moments_out = moments_acc.get();
+        }
+        if (moments_in && moments_in->dim() != source.dim()) {
+            throw Error(ErrorCode::InvalidParam,
+                        "build-tree: --pca-from-moments: moments have dim " +
+                        std::to_string(moments_in->dim()) +
+                        " but the input has dim " +
+                        std::to_string(source.dim()) + " — rebuild the moments");
+        }
+    };
+
     bool is_parquet = !src_tree && input_path.size() >= 8 &&
         input_path.compare(input_path.size() - 8, 8, ".parquet") == 0;
     // Also check if it's a glob that matches parquet files
@@ -673,6 +722,7 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
             gcfg.vectors_only = !fdat_path.empty();
             gcfg.vector_fp16 = p.exist("vector-fp16");
             ParquetGlobSource source(shard_paths, gcfg);
+            attach_moments(source);
             if (fdat_path.empty()) {
                 cfg.filter_schema = source.schema();
             }
@@ -685,6 +735,7 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
             pcfg.normalize = need_normalize;
             pcfg.vector_fp16 = p.exist("vector-fp16");
             ParquetSource source(shard_paths[0], pcfg);
+            attach_moments(source);
             if (fdat_path.empty()) {
                 cfg.filter_schema = source.schema();
             }
@@ -694,11 +745,13 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
     } else if (src_tree) {
         TreeSource source(*src_tree,
             std::max<uint32_t>(1u, p.get<uint32_t>("chunk-vectors")));
+        attach_moments(source);
         result = tree::IVFTreeIndex::build_streaming_pca(
             source, p.get<std::string>("index"), cfg);
     } else {
         fbin_src = std::make_unique<FbinSource>(input_path,
             std::max<uint32_t>(1u, p.get<uint32_t>("chunk-vectors")));
+        attach_moments(*fbin_src);
         result = tree::IVFTreeIndex::build_streaming_pca(
             *fbin_src, p.get<std::string>("index"), cfg);
     }
@@ -721,6 +774,12 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
                           << " cached_bytes=" << d.cached_bytes << "\n";
             }
         }
+    }
+    if (!moments_out_path.empty() && cfg.moments_out) {
+        cfg.moments_out->save(moments_out_path);
+        std::cerr << "build-tree: wrote moments " << moments_out_path << " ("
+                  << cfg.moments_out->dim() << " dims x "
+                  << cfg.moments_out->n() << " rows)\n";
     }
     if (!hist_out_path.empty()) {
         const uint32_t dim = result.dim;
