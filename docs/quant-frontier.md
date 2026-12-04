@@ -93,8 +93,9 @@ by ≤ 0.03 pp (2-bit cells gain up to 0.4 pp).
    information the dropped 256 dims carry, and bits cannot buy it back.
 5. **The 4-bit → 8-bit headroom is real: +5.5 pp** (0.933 → 0.988), not the
    ≤ 0.5 pp that would have stopped accuracy work on the grid. It costs 2×
-   bytes, which D.4 already rejected as a *scan* grid; the headroom is what
-   the 8-bit rerank tier already spends its bytes on.
+   bytes, which D.4 already rejected as a *scan* grid; the headroom is what an optional
+8-bit rerank tier (`quantizer-selection.md`) would spend ~1.5 KB/vec on; the
+tree does not carry one by default.
 6. Adding the row's dropped-dim energy to the decoded distance (a 4 B/row
    residual norm, "+E" in the TSV) makes ranking **worse** at every k < 768
    (640 × 4: 0.890 → 0.827): without the query × dropped-dim cross term the
@@ -114,8 +115,12 @@ by ≤ 0.03 pp (2-bit cells gain up to 0.4 pp).
   a flatter spectrum the *cost* of dropping dims should be similar or worse
   (no small set of dominant dims to keep).
 
-Scope note: these are ceilings for a pipeline that only ever sees the 4-bit
-reconstruction. The tree's end-to-end recall@10 at f = 0.1 is 0.981
-(`scalar_shape`), above the 0.933 ceiling, because the rerank tier ranks with
-more than the 4-bit decode; the frontier bounds the scan + decoded-rerank
-stage and any design that stores only the one code.
+Scope note. The tree stores only this one 4-bit code (gen0: 4.82 GB for 10 M
+rows, 482 B/row all structure included; default rerank = decoded codes),
+and `spike_decoded_ceiling` on gen0 gives the same strict top-10 ceiling as
+here (0.9292 vs 0.933 for the 20 k-row fit in this harness). The engine's
+`recall@10` of 0.981 at f = 0.1 is a different quantity: containment of the
+true top-10 in an adaptive shortlist of about 31 results per query, which the
+caller re-scores. So the frontier is the engine's strict-ranking ceiling; the
+product contract is "4-bit codes + a shortlist", not a final top-10 from the
+codes alone.

@@ -151,10 +151,14 @@ The refit histogram is H_A plus a wave of 1 M culturax rows (five languages,
 at f = 0.05**, for a reconstruction error that doubled. Two rebuilds with
 carried membership differ by ~0.07 pp on their own (S6_10 has the larger
 error and the slightly higher recall), so the loss is at the noise floor of
-the rebuild itself. The engine absorbs the doubled 4-bit error because the
-rerank tier ranks with more than the 4-bit decode; the offline arm (§3) ranks
-with the 4-bit reconstruction alone, where the same doubling costs 1.1 pp.
-Both numbers are true for their pipelines.
+the rebuild itself. The tree tolerates the doubled 4-bit error because its
+`recall@10` is containment in an adaptive shortlist (about 31 results per
+query at the default gap cut), re-scored by the caller; it does not store or
+rank with anything beyond the 4-bit codes (default rerank = decoded codes;
+`spike_decoded_ceiling` on gen0 gives a strict top-10 ceiling of 0.9292). The
+offline arm (§3) ranks a strict top-10 from the 4-bit reconstruction alone,
+where the same doubling costs 1.1 pp. Use the offline number for strict
+ranking from one code, the tree number for shortlist containment.
 
 ## 5. Routing basis from moments (lever 3)
 
@@ -302,5 +306,5 @@ with its own grid.
 | Single grid + one-shot re-encode | Bounded (0 violations, tight) but costs about one more quantization step per re-encode: −1.1 pp offline at the first refit, −3.0 pp after three waves (mild), −3…−6 pp (extreme); in the tree at 10 M −0.1 pp. Use it only to merge cohorts when their number must be capped. |
 | Cohorts | **The design.** Grid id per row/segment; the query prepares tables per grid; fit noise per cohort (±0.5 pp on 200 k rows) and the number of live grids are the costs to engineer down. |
 | Moments PCA (lever 3) | Built. Its basis is *better* than today's by +3.4 / +1.3 pp at f = 0.05 / 0.1, because today's sample fit is a weak sketch; a basis change derived from reconstructions costs ≤ 0.15 pp. Follow-up plan: exact PCA as the default. |
-| Local rulers | `local_scalar` (global shape law + a per-leaf fp16 ruler) is the local-adaptation candidate: at parity in search CPU with the global family since the fused rerank (2026-12-04), and a ruler fitted from a leaf's own ingest histogram needs no trigger and no re-encode. Unmeasured: whether its −37 % reconstruction error shows in recall without the rerank tier, and the membership-carried fixed point at 10 M (D.6). |
+| Local rulers | `local_scalar` (global shape law + a per-leaf fp16 ruler) is the local-adaptation candidate: at parity in search CPU with the global family since the fused rerank (2026-12-04), and a ruler fitted from a leaf's own ingest histogram needs no trigger and no re-encode. Unmeasured: whether its −37 % reconstruction error shows in recall (there is no extra rerank tier in the tree; the question is strict top-10 vs shortlist containment), and the membership-carried fixed point at 10 M (D.6). |
 | Not measured | Plane-row bit flips for the basis change (the tree number is in §5.2); `local_*` families under a grid refit; a second corpus for the PCA result; the extreme arm in the tree (it would need a gemma-coded cohere-sized tree). |
