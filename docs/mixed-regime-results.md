@@ -177,3 +177,15 @@ engine/CLI limitation, not a data problem.
 `measure.sh`, `cold_bench.sh`, `results/bench.tsv`, `results/snap/`,
 `logs/` (every build/search/ceiling log, PIDs in `logs/*.pid`).
 Trees: T1 ≈ 115 MB, T2/T3 ≈ 580 MB.
+
+## Decision (2026-12-04)
+
+Follow-up on cohere10m (`per-leaf-rulers-cohere10m.md`): per-leaf rulers
+raise STRICT top-10 from the codes by 1.5 pp (0.9292 → 0.9445; 0.9477 with
+the exact basis) at search-CPU parity, and a codes-only rebuild with
+membership carried is bit-exact. Since the product sells strict top-10 from
+the codes, `local_scalar` + exact PCA is the engine's default
+(`quantization-base.md` §C.0). The null error result of this test stands and
+is explained: CulturaX-nomic leaves are barely tighter than the corpus
+(within-leaf/global variance 0.82 vs 0.42 on Cohere), so rulers have little
+to fit there — no gain, no harm.

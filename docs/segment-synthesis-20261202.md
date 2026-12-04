@@ -149,3 +149,35 @@ If re-encode error halves each step and search is flat, the limiting factor
 for accuracy is not re-encode at all — it is the *initial* quantizer. Every
 byte spent on better first-generation codes pays more than any amount of
 originals preservation.
+
+## 6. Revision 2026-12-04 (after the quantization-levers measurement pass)
+
+Stance A stands, with four changes the measurements forced
+(`quant-frontier.md`, `quant-adaptation.md`, `per-leaf-rulers-cohere10m.md`,
+`mixed-regime-results.md`):
+
+1. **The default is per-leaf rulers + exact basis** (`quantization-base.md`
+   §C.0). The "per-leaf families need membership stability or a global
+   grid" clause resolves to membership stability: with membership carried
+   a codes-only rebuild of a ruler tree is bit-exact at 10 M; without it,
+   it is not a fixed point.
+2. **"Refit at explicit rebalance from originals" is not a routine step.**
+   A grid refit plus re-encode is bounded (0 violations of the one-shot
+   bound) but costs about one extra quantization step each time. Stored
+   rows are never re-encoded for adaptation; new rows take the grid in
+   force (≤ 0.45 pp under language drift).
+3. **The drift trigger of D.7 is not an engine component for now.** χ² on
+   ingest histograms detects any shift, including shifts that cost the
+   grid nothing. Nothing drives it without cohorts, and cohorts are not
+   the design. The accumulators stay (basis and rulers use them).
+4. **Section 5's provocation is contradicted.** The limiting factor is not
+   the initial quantizer: better first-generation codes (bits, dimensions,
+   level laws) moved tree recall ≤ 0.07 pp or cost bytes; the routing
+   basis moved it +3.4 / +1.3 pp because the old basis was a randomized
+   sketch. Rulers do move STRICT top-10 (+1.5…+1.9 pp), which is why they
+   are in the default.
+
+Still open from §3: lineage headers and the drift canary are not built;
+"never refit on reconstructions" is enforced by build flags, not by the
+engine; and no harness has run insert/delete/vacuum on a real tree (the
+library has the paths, the CLI does not).

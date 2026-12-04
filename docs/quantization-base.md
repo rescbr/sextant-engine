@@ -1,6 +1,8 @@
 # Quantization base — the "quantvec DB" design document
 
-**Status: design document (2026-12-03), revised after the measurement pass of the same day.**
+**Status: design document (2026-12-03), revised after the measurement pass of the same day. DEFAULT DECIDED 2026-12-04: `local_scalar` (per-leaf rulers on the shape law) + exact PCA basis — see §C.0; not yet the engine's built-in default.**
+
+
 Measured since the first pass: D.9 is closed (`quant-frontier.md`), D.7 has numbers
 (`quant-adaptation.md`: trigger, single grid vs cohorts, one-shot re-encode in the tree),
 and the routing basis turned out to be a weak sketch (D.10). Built: `MomentAccumulator`,
@@ -140,6 +142,32 @@ do not carry a grid id yet (cohorts, `quant-adaptation` §3).
 | Why the shape law | keeps the arithmetic scan (1.86× over the gather form at 4 bits, scalar code) while approximating LM on near-Gaussian marginals | quantizer header; 0c |
 | Per-leaf variant | `local_scalar`: fp16 `lo/steps` per leaf (≈ +10.6 MB per 10 M tree), same kernel + one ruler fetch | 0c |
 
+### C.0 The default (decided 2026-12-04)
+
+**`local_scalar` + exact PCA basis.** The product sells strict top-10 from
+the codes; callers may re-score the shortlist, but not all can. On cohere10m:
+
+| mode | recon L2² | strict top-10 from codes | shortlist recall f=0.05 / 0.1 |
+|---|---|---|---|
+| `scalar_shape`, sketched basis (old default) | 0.00527 | 0.9292 | 0.9430 / 0.9810 |
+| `scalar_shape`, exact basis | 0.00527 | 0.9292 | 0.9771 / 0.9941 |
+| `local_scalar`, sketched basis | 0.00331 | 0.9445 | 0.9435 / 0.9817 |
+| **`local_scalar`, exact basis** | 0.00308 | **0.9477** | 0.9774 / 0.9947 |
+
+[M, `per-leaf-rulers-cohere10m.md`, `quant-adaptation.md` §5.] Search CPU
+at parity with the global grid (the old +50 % was a rerank bug, fixed).
+Why these two and nothing else: every other grid lever (bits, dimensions,
+level laws, adaptation) moves strict or shortlist recall by ≤ 0.07 pp in the
+tree or costs bytes (D.1–D.5, D.9, D.7); rulers are the one grid change
+that moves strict ranking (+1.5…+1.9 pp), and the basis is the one change
+that moves shortlist recall (+3.4 / +1.3 pp). Conditions: rulers are fitted
+from the leaf's own rows at ingest and never on reconstructions; rows keep
+their leaf through codes-only rebuilds (bit-exact at 10 M); the basis is
+carried or refit from moments. Rulers help only where leaves are tighter
+than the corpus (within-leaf/global variance 0.42 on Cohere, 0.82 on
+CulturaX-nomic: no gain there, no harm either). Not yet the built-in
+default: needs `docs/exact-pca-handoff.md` and a default flip.
+
 Measured at 10 M, cold, f = 0.05 / 0.1 / 0.2 [M, 0c]:
 
 | Family | recon L2² | recall@10 | QPS f=0.1 (median of 4) | search CPU / 1000 q | kernel |
@@ -251,7 +279,7 @@ What survives:
 | Cost | Per leaf: 2 × 768 fp16 ≈ 3 KB (+10.6 MB per 10 M). Scan kernel identical to the global family; the ruler is folded into per-leaf tables by a padded AVX-512/NEON pass (~1 % of cycles). The +50 % search CPU of 0c was the rerank decoding into a heap vector per call, not the ruler; with the fused rerank local_scalar is within noise of `scalar_shape` (28.8 vs 28.0 user s at f = 0.1, warm, identical recall) [M, 2026-12-04]. Cold QPS not re-run. Build RSS for anchored local builds 10.6 GB vs 6.1 GB global [M, 0c]. |
 | Carried state | **How it resolves `local_scalar`'s instability**: the instability is membership movement between rulers (54.5 % of rows in one anchored 10 M generation; kept-leaf rows churn 2.3 %). With segments owning their rows (A5 semantics) and the correction carried with the segment, a non-moving row never sees another ruler; a moved row is re-encoded once against its new segment's correction and pays the error once (A4: 0.00331 → 0.00383 overall) [M, 0d]. The correction is two quantiles (or mean/σ) per dim of the leaf's originals ⇒ moment/histogram-based, reversible. No new per-row field. |
 | Risks / dead end if | Segments are rebuilt/re-clustered as a whole (then it decays as in 0b/0c); the global grid itself is refit from originals and every correction must then be re-expressed (exact: compose the affine maps) or every row re-encoded (D7). |
-| Verdict | **experiment, now cheap in CPU** — but only inside the segment model: gate-0-style chain with membership carried, 3+ generations at 10 M, plus the moments accumulator. |
+| Verdict | **the default family (decided 2026-12-04, §C.0)** — inside the segment model, membership carried: gate-0-style chain with membership carried, 3+ generations at 10 M, plus the moments accumulator. |
 
 ### D.7 Adaptation under a streaming corpus with codes only (B2 / B3)
 
@@ -296,7 +324,7 @@ What survives:
 | Effect | Same codes, same grid (anchored gen0, reconstructions bit-identical), only the basis differs: recall@10 0.9430 / 0.9810 / 0.9945 → **0.9771 / 0.9941 / 0.9985** at f = 0.05 / 0.1 / 0.2 (+3.4 / +1.3 / +0.4 pp), QPS within spread. f = 0.05 with the exact basis ≈ f = 0.1 with the sketch: half the probed leaves at equal recall. [M] |
 | Basis | `--pca-from-moments`: cov = Σxxᵀ/n − μμᵀ from `MomentAccumulator` of all 10 M originals → Jacobi. The moments-vs-sample difference is nil (63.04 % vs 62.96 % captured on the other's covariance); what matters is exact vs sketched. |
 | Basis change | Routing + plane derived from reconstructions under the moments basis (M0d): −0.04 pp at f = 0.1, +0.14 pp at f = 0.05 vs from originals (M0o). The −0.3…−0.45 pp of gate 0d came from refitting the basis on reconstructions, not from deriving routing from them. [M] |
-| Verdict | **experiment → adopt (follow-up plan).** One corpus. Make an exact PCA the default routing basis (moments path, or a corrected sample fit), and re-check the A3/A4 carry semantics: a basis change is a routing change, carried centroids are basis-specific. |
+| Verdict | **adopt — part of the default (decided 2026-12-04, §C.0); follow-up plan `exact-pca-handoff.md`.** One corpus. Make an exact PCA the default routing basis (moments path, or a corrected sample fit), and re-check the A3/A4 carry semantics: a basis change is a routing change, carried centroids are basis-specific. |
 
 ---
 

@@ -1,7 +1,10 @@
 # Handoff: make the routing PCA basis exact
 
 **Status: plan for a follow-up change (2026-12-04). Nothing here is
-implemented beyond what `quant-adaptation.md` §5 lists.**
+implemented beyond what `quant-adaptation.md` §5 lists. Decided 2026-12-04:
+exact PCA together with `local_scalar` is the engine's default run mode
+(`quantization-base.md` §C.0) — this handoff is the implementation plan for
+the basis half; the family half is a default flip plus the D.6 checks.**
 
 ## The bug
 
@@ -42,8 +45,11 @@ lucky sketch, not a good basis.
 
 ## Goal
 
-A build without any new flag gets an exact top-32 routing basis; old trees
-keep working unchanged (the basis is stored in each tree's PCA blob).
+A build without any new flag gets an exact top-32 routing basis AND the
+`local_scalar` family (per-leaf rulers); old trees keep working unchanged
+(the basis and rulers are stored in the tree). Gate: strict decoded top-10
+0.9477 ± 0.3 pp and shortlist recall of `per-leaf-rulers-cohere10m.md` on
+cohere10m.
 
 ## Work items
 
