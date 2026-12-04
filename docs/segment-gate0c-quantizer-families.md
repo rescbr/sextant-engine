@@ -38,7 +38,7 @@ re-dump on the direct path reproduced their digests (`15ad2da9…` = `g0_lm`, `f
 |---|---|---|---|---|---|---|
 | `scalar_shape` (default) | 0.00527 | 0.9430 / 0.9810 / 0.9945 | 374.0, 357.6, 355.6, 317.2 | **356.6** | exact fixed point (digest =, 100 % identical codes) | arithmetic MAC (shared-shape) |
 | `scalar_lloydmax` | 0.00397 (−25 %) | 0.9436 / 0.9816 / 0.9949 | 70.6, 69.3, 71.5, 70.5 | **70.6** | exact fixed point (digest =, 100 % identical codes) | **per-nibble LUT, 5.0× slower** |
-| `local_scalar` | 0.00331 (−37 %) | 0.9435 / 0.9817 / 0.9952 | 328.7, 287.9, 331.4, 330.8 | **329.8** | **not a fixed point**: L2² +49 %, 42 % nibble churn | arithmetic MAC per leaf (ruler fetch, +50 % CPU) |
+| `local_scalar` | 0.00331 (−37 %) | 0.9435 / 0.9817 / 0.9952 | 328.7, 287.9, 331.4, 330.8 | **329.8** | **not a fixed point**: L2² +49 %, 42 % nibble churn | arithmetic MAC per leaf (see the 2026-12-04 note below) |
 
 Recall differences between the three families are **≤ 0.07 pp at every f** although reconstruction error
 differs by 37 %: at this operating point recall is routing-bound, not reconstruction-bound. QPS differences
@@ -314,3 +314,17 @@ python3 $R/analyze.py          # -> results.json, summary.tsv (churn / membershi
 # suites: not re-run in this pass — no engine source was touched. Last recorded run (both suites) 2026-12-02 19:08,
 #   10 min before the first cell here, 28/28 OK release and 28/28 OK ASAN; no source file is newer than the binary.
 ```
+
+## Note 2026-12-04 — the "+50 % scan CPU" of `local_scalar` was the rerank
+
+Re-measured after a fused, allocation-free rerank for `LocalScalarCoder`
+(`src/tree/coders/local_scalar_bind.*`: per-leaf tables folded in
+`bind_leaf`, rerank through the shared `scalar_arith_dist1`). The 43–50 user
+s in this document were ~9.4 s of rerank by decode into a heap vector per
+call, ~3.9 s in `malloc` and ~1.6 s of ruler preparation; the scan kernel is
+the same batched 4-query kernel in both families. After the change (warm, 16
+threads, 1000 queries): 28.8 user s vs 28.0 for `scalar_shape` at f = 0.1
+(43.4 before), 21.1 vs 20.4 at f = 0.05 (33.0 before); recall identical to
+four decimals (0.9435 / 0.9817). The QPS and CPU figures above stand as the
+pre-fix measurement; cold QPS was not re-run. The "not a fixed point"
+finding is unaffected.

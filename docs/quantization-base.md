@@ -146,7 +146,7 @@ Measured at 10 M, cold, f = 0.05 / 0.1 / 0.2 [M, 0c]:
 |---|---|---|---|---|---|
 | `scalar_shape` | 0.00527 | 0.9430 / 0.9810 / 0.9945 | 356.6 | 28–32 user s | arithmetic MAC |
 | `scalar_lloydmax` | 0.00397 (−25 %) | 0.9436 / 0.9816 / 0.9949 | 70.6 (**5.0× slower**) | 217–221 user s | per-nibble LUT |
-| `local_scalar` | 0.00331 (−37 %) | 0.9435 / 0.9817 / 0.9952 | 329.8 | 43–50 user s | arithmetic MAC + ruler |
+| `local_scalar` | 0.00331 (−37 %) | 0.9435 / 0.9817 / 0.9952 | 329.8 (pre-fix, see D.6) | **28–29 user s** (43–50 before the fused rerank, 2026-12-04) | arithmetic MAC + ruler |
 
 Ceiling context: decoded-ranking recall@10 of the 4-bit codes is the upper
 bound for everything above them. Cohere 100 k scalar LM: **0.922** (Python
@@ -248,10 +248,10 @@ What survives:
 |---|---|
 | Mechanism | `local_scalar` fits an fp16 `(lo_d, step_d)` per leaf from the leaf's own vectors [M]. Alternative B4: keep the global grid as the fixed point and carry a **per-leaf affine correction** `(a_l, b_l)` with the membership; a split copies the parent's correction until the child's own ingest histogram is large enough to refit [L, SUMMARY-B]. |
 | Expected gain | [M] leaf-local ruler: −37 % recon error, +0.07 pp recall, +50 % scan CPU, +10.6 MB/10 M tree. [L] LVQ: locality of the affine parameters is what matters; no paper isolates leaf-local vs global at equal bits. |
-| Cost | Per leaf: 2 × 768 fp16 ≈ 3 KB; kernel needs the ruler fetch per leaf (+50 % CPU measured) [M]. Build RSS for anchored local builds 10.6 GB vs 6.1 GB global [M, 0c]. |
+| Cost | Per leaf: 2 × 768 fp16 ≈ 3 KB (+10.6 MB per 10 M). Scan kernel identical to the global family; the ruler is folded into per-leaf tables by a padded AVX-512/NEON pass (~1 % of cycles). The +50 % search CPU of 0c was the rerank decoding into a heap vector per call, not the ruler; with the fused rerank local_scalar is within noise of `scalar_shape` (28.8 vs 28.0 user s at f = 0.1, warm, identical recall) [M, 2026-12-04]. Cold QPS not re-run. Build RSS for anchored local builds 10.6 GB vs 6.1 GB global [M, 0c]. |
 | Carried state | **How it resolves `local_scalar`'s instability**: the instability is membership movement between rulers (54.5 % of rows in one anchored 10 M generation; kept-leaf rows churn 2.3 %). With segments owning their rows (A5 semantics) and the correction carried with the segment, a non-moving row never sees another ruler; a moved row is re-encoded once against its new segment's correction and pays the error once (A4: 0.00331 → 0.00383 overall) [M, 0d]. The correction is two quantiles (or mean/σ) per dim of the leaf's originals ⇒ moment/histogram-based, reversible. No new per-row field. |
 | Risks / dead end if | Segments are rebuilt/re-clustered as a whole (then it decays as in 0b/0c); the global grid itself is refit from originals and every correction must then be re-expressed (exact: compose the affine maps) or every row re-encoded (D7). |
-| Verdict | **experiment** — but only inside the segment model: gate-0-style chain with membership carried, 3+ generations at 10 M, plus the moments accumulator. |
+| Verdict | **experiment, now cheap in CPU** — but only inside the segment model: gate-0-style chain with membership carried, 3+ generations at 10 M, plus the moments accumulator. |
 
 ### D.7 Adaptation under a streaming corpus with codes only (B2 / B3)
 
