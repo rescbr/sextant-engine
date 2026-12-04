@@ -1,6 +1,7 @@
 #include "local_scalar_coder.hpp"
 
 #include "coder_util.hpp"
+#include "local_scalar_bind.hpp"
 #include "simd_kernels.hpp"
 #include "util/fp16.hpp"
 
@@ -27,7 +28,25 @@ struct LocalScalarCoder::Setup : public ScanSetup {
     std::vector<int8_t> a8, a8_lo;
     float i8_inv = 0.f;
     int i8_mode = 0;
+    // Fused rerank tables (L2 only), built per leaf in bind_leaf:
+    // dist = rr_a + Σ_d rr_b[d]·g + rr_c[d]·g² with g = raw nibble (0..15),
+    // exactly the scalar_lm quadratic form with the leaf ruler as "levels".
+    float rr_a = 0.f;
+    std::vector<float> rr_b, rr_c;  // padded to the 16-dim kernel width
+    std::vector<float> query_pad;   // padded query for the vector bind loop
+    bool rr_ready = false;
 };
+
+namespace {
+// Uniform local rulers: level = lo + step·nibble, so g IS the nibble and
+// the u8 map is the identity (sg = 1) — the same tables scalar_lm builds
+// for the unshaped case.
+constexpr uint8_t k_lsc_gu8[16] = {0, 1, 2, 3, 4, 5, 6, 7,
+                                   8, 9, 10, 11, 12, 13, 14, 15};
+constexpr float k_lsc_g[16] = {0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f,
+                               8.f, 9.f, 10.f, 11.f, 12.f, 13.f, 14.f,
+                               15.f};
+}  // namespace
 
 LocalScalarCoder::LocalScalarCoder(const CoderParams& params)
     : params_(params) {}
@@ -267,6 +286,14 @@ std::unique_ptr<ScanSetup> LocalScalarCoder::scan_setup(const float* query) {
     s->query_copy.assign(query, query + params_.dim);
     const uint32_t padded = (params_.dim + 15) / 16 * 16;
     s->a_uni.assign(padded, 0.f);
+    s->query_pad.assign(padded, 0.f);
+    std::memcpy(s->query_pad.data(), query, params_.dim * sizeof(float));
+    // Fused L2 rerank uses per-leaf quadratic tables (bind_leaf); IP keeps
+    // the decode-dot path (the bias fold scales the reconstruction, which
+    // is linear — not expressible in the quadratic form).
+    s->rr_ready = (params_.metric == MetricKind::L2Sq);
+    s->rr_b.assign(padded, 0.f);
+    s->rr_c.assign(padded, 0.f);
     s->i8_mode = 0;
 #if defined(__ARM_FEATURE_DOTPROD) || defined(SEXTANT_HAS_AVX512_SCAN)
     {
@@ -289,38 +316,47 @@ void LocalScalarCoder::bind_leaf(ScanSetup& setup, const uint8_t* leaf) const {
     auto& s = static_cast<Setup&>(setup);
     const auto* lh = reinterpret_cast<const TreeLeafHeader*>(leaf);
     const uint16_t dim = params_.dim;
-    const float* query = s.query_copy.data();
+    const uint32_t padded = (dim + 15) / 16 * 16;
     const float16_t* lo16 = reinterpret_cast<const float16_t*>(
         leaf + lsc_levels_offset(lh->summary_size));
     const float16_t* st16 = lo16 + dim;
-    s.c0 = 0.f;  // local sets its own per-leaf c0 (NOT the global one)
-    for (uint32_t d = 0; d < dim; ++d) {
-        s.a_uni[d] = query[d] * static_cast<float>(st16[d]);
-        s.c0 += query[d] * static_cast<float>(lo16[d]);
+    // Per-leaf rulers -> f32 once, into padded thread_local scratch (zero
+    // tail). Padded lanes contribute exact zeros to every reduction in the
+    // kernel below, and the i8 rounding maps a padded 0 to 0, so no tail
+    // special-casing.
+    static thread_local std::vector<float> lo_f, st_f;
+    if (lo_f.size() < padded) {
+        lo_f.assign(padded, 0.f);
+        st_f.assign(padded, 0.f);
     }
+    cast_fp16_to_fp32(lo16, lo_f.data(), dim);
+    cast_fp16_to_fp32(st16, st_f.data(), dim);
+    // a8 / a8_lo are sized once; the kernel overwrites the full padded
+    // width, so no per-leaf assignment either.
     if (s.i8_mode) {
-        const uint32_t padded8 = (dim + 15) / 16 * 16;
-        if (s.a8.size() < padded8) s.a8.assign(padded8, 0);
-        if (s.i8_mode >= 2 && s.a8_lo.size() < padded8)
-            s.a8_lo.assign(padded8, 0);
-        float amax = 1e-12f;
-        for (uint32_t d = 0; d < dim; ++d)
-            amax = std::max(amax, std::fabs(s.a_uni[d]));
-        const float i8_scale = 127.0f / amax;
-        s.i8_inv = 1.0f / i8_scale;
-        for (uint32_t d = 0; d < dim; ++d) {
-            float q = s.a_uni[d] * i8_scale;
-            const int8_t hi = static_cast<int8_t>(q >= 0.f
-                ? (q + 0.5f >= 127.f ? 127.f : q + 0.5f)
-                : (q - 0.5f <= -127.f ? -127.f : q - 0.5f));
-            s.a8[d] = hi;
-            if (s.i8_mode >= 2) {
-                const float r = q - static_cast<float>(hi);
-                s.a8_lo[d] = static_cast<int8_t>(r >= 0.f
-                    ? r * 127.f + 0.5f : r * 127.f - 0.5f);
-            }
-        }
+        if (s.a8.size() < padded) s.a8.assign(padded, 0);
+        if (s.i8_mode >= 2 && s.a8_lo.size() < padded)
+            s.a8_lo.assign(padded, 0);
     }
+    LscBindIO io;
+    io.dim = dim;
+    io.padded = padded;
+    io.i8_mode = s.i8_mode;
+    io.q = s.query_pad.data();
+    io.lo_f = lo_f.data();
+    io.st_f = st_f.data();
+    io.a_uni = s.a_uni.data();
+    io.rr_b = s.rr_b.data();
+    io.rr_c = s.rr_c.data();
+    io.a8 = s.a8.data();
+    io.a8_lo = s.a8_lo.data();
+    io.rr_a = 0.f;
+    io.c0 = 0.f;  // local sets its own per-leaf c0 (NOT the global one)
+    io.i8_inv = 0.f;
+    lsc_bind_leaf_compute(io);
+    s.rr_a = io.rr_a;
+    s.c0 = io.c0;
+    s.i8_inv = io.i8_inv;
 }
 
 ScalarScanCtx LocalScalarCoder::make_scan_ctx(const ScanSetup& setup,
@@ -412,6 +448,27 @@ void LocalScalarCoder::scan_leaf_batch_expanded(
     scalar_scan_leaf_batch(c4, n, heaps);
 }
 
+float LocalScalarCoder::rerank(const float* query, const ScanSetup& setup,
+                               const uint8_t* leaf, uint32_t local_idx,
+                               float* scratch_decoded) {
+    const auto& s = static_cast<const Setup&>(setup);
+    // Fused shuffle-dot rerank (L2): reuse the scalar_lm kernel verbatim —
+    // the nibble IS the g value (uniform rulers, identity u8 map), so the
+    // per-leaf tables built in bind_leaf plug straight in. No decode, no
+    // allocation (this was ~70% of the family's rerank gap).
+    if (s.rr_ready) {
+        const auto* lh = reinterpret_cast<const TreeLeafHeader*>(leaf);
+        const uint8_t* code =
+            leaf + lsc_codes_offset(lh->summary_size, params_.dim) +
+            static_cast<uint64_t>(local_idx) * code_size();
+        return coders::scalar_arith_dist1(code, params_.dim, code_size(),
+                                          s.rr_a, s.rr_b.data(),
+                                          s.rr_c.data(), k_lsc_gu8,
+                                          k_lsc_g);
+    }
+    return rerank(query, leaf, local_idx, scratch_decoded);
+}
+
 float LocalScalarCoder::rerank(const float* query, const uint8_t* leaf,
                                uint32_t local_idx, float* scratch_decoded) {
     const auto* lh = reinterpret_cast<const TreeLeafHeader*>(leaf);
@@ -429,7 +486,10 @@ float LocalScalarCoder::rerank(const float* query, const uint8_t* leaf,
             static_cast<uint64_t>(lh->count) * ((dim + 1) / 2));
         ls_bias = biases[local_idx];
     }
-    std::vector<float> decoded(dim);
+    // No heap allocation: warm thread_local decode scratch (search never
+    // reaches here when the fused path is armed).
+    static thread_local std::vector<float> decoded;
+    decoded.resize(dim);
     decode_one_with_levels(lo16, st16, code, dim, decoded.data());
     // Fold the per-vector IP bias into the decoded vector so the generic dot
     // below carries the correction (IP only; bias == 1 otherwise).

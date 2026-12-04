@@ -273,6 +273,7 @@ engine_sources = [
     'src/tree/coders/global_pq_coder.cpp',
     'src/tree/coders/local_pq_coder.cpp',
     'src/tree/coders/scalar_lm_coder.cpp',
+    'src/tree/coders/local_scalar_bind.cpp',
     'src/tree/coders/local_scalar_coder.cpp',
     'src/tree/tree_estimator.cpp',
     'src/tree/filter_scan.cpp',

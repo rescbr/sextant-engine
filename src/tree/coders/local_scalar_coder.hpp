@@ -67,6 +67,9 @@ public:
                                  uint32_t n) override;
     float rerank(const float* query, const uint8_t* leaf, uint32_t local_idx,
                  float* scratch_decoded) override;
+    float rerank(const float* query, const ScanSetup& setup,
+                 const uint8_t* leaf, uint32_t local_idx,
+                 float* scratch_decoded) override;
 
     SplitPlan plan_split(const uint8_t* leaf, const uint8_t* codes,
                          const float* vecs, uint32_t count,
