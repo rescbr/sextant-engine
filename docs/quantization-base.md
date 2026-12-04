@@ -1,6 +1,11 @@
 # Quantization base — the "quantvec DB" design document
 
-**Status: design document (2026-12-03). Nothing in §D–§E is implemented.**
+**Status: design document (2026-12-03), revised after the measurement pass of the same day.**
+Measured since the first pass: D.9 is closed (`quant-frontier.md`), D.7 has numbers
+(`quant-adaptation.md`: trigger, single grid vs cohorts, one-shot re-encode in the tree),
+and the routing basis turned out to be a weak sketch (D.10). Built: `MomentAccumulator`,
+`HistogramAccumulator` (`drift_score`, `expected_distortion`), `--moments-out`,
+`--pca-from-moments`, routing carry without grid anchoring (the one-shot re-encode route).
 Regime: quantized codes are the *only* stored form of a vector. The engine owns
 the vectors; there are no stored originals. Rebuilds, splits, vacuum and
 upgrades re-encode rows from **decoded codes**.
@@ -100,9 +105,13 @@ vs the **original** ground truth, cold, deterministic per tree.
 | Per leaf / segment | quantizer grid (or leaf ruler); leaf centroid; PCA basis; plane header; lineage (family, version, generation) | Grid: per-dim marginal histograms of originals, 64–256 bins (done: recon −1 %, recall within 0.03 pp) [M, 0c-D]. Centroid/PCA: `(n, Σx, Σxxᵀ)` of originals — **not built**. |
 | Per index | global level table, PCA basis | same |
 
-Status against this model: `--anchor-quantizers` and `--carry-routing` exist
-[0d]; the moments accumulator, the ingest-time histogram and the vacuum/split
-paths do not.
+Status against this model: `--anchor-quantizers` and `--carry-routing` exist [0d]; the
+moments accumulator (`MomentAccumulator`, `--moments-out` / `--pca-from-moments`) and the
+reversible ingest histogram (`HistogramAccumulator`: signed counts, `drift_score`,
+`expected_distortion`) exist [quant-adaptation §1]; `--carry-routing` without
+`--anchor-quantizers` + `--fit-from-histogram` refits the grid and re-encodes every row
+once with the routing carried. The vacuum/split/insert paths do not use them yet; rows
+do not carry a grid id yet (cohorts, `quant-adaptation` §3).
 
 ### B.4 What remains unmeasured
 
@@ -251,9 +260,10 @@ What survives:
 | What every published method does | Consume **arriving originals**: Online PQ updates codebooks on new batches [L, 1711.10775]; streaming LVQ refreshes μ from a recent window and never re-encodes stored rows [L, 2402.02044]; CoDEQ assumes full precision on disk as an axiom [L, 2512.18335]. None refits on stored codes. Why it does not apply: new originals adapt the grid for *new* rows; a stored row keeps its old code, so after a drift the index holds two grids and the frozen one silently loses recall (CoDEQ's FrozenPQ decay). For already-stored rows the only options are carry, or one re-encode from the reconstruction. |
 | Reversible statistics | Per-dim **histograms with signed counts** (fixed or equi-depth bins): add and subtract exactly; 64–256 bins suffice for the grid fit [M, 0c-D]. **`(n, Σx, Σxxᵀ)` per leaf**: exact and reversible PCA refit from originals; 2.4 MB/leaf at d = 768 fp32 ⇒ ~6.9 GB for 2900 leaves at 10 M — too heavy per leaf unless segments are far fewer than leaves; Frequent Directions sketches the covariance with ‖AᵀA−BᵀB‖₂ ≤ ‖A−A_k‖²_F/(ℓ−k) [L, 1501.01711]. KLL gives mergeable quantiles but cannot subtract [L, 1603.05346]. |
 | Drift trigger | QuantTree: χ²/TV on an equal-probability histogram of new **originals**, distribution-free thresholds, K = 32…128 [L, boracchi18a]. Compute on ingest; never on reconstructions. |
-| One-shot re-encode against a histogram-fitted grid | **[A] ARGUMENT, not a measurement.** Let x be the original, x̂₁ = x + e₁ the stored reconstruction with per-dim step Δ₁, Q₂ the new grid with step Δ₂. Per dimension \|e₁\| ≤ Δ₁/2 and \|Q₂(x̂₁) − x̂₁\| ≤ Δ₂/2, so the re-encoded row satisfies \|x̂₂ − x\| ≤ (Δ₁ + Δ₂)/2 per dim: bounded once, and then anchored — it does not accumulate, unlike a refit. Under the usual uniform-noise model E[e₂²] ≈ (Δ₁² + Δ₂²)/12, i.e. up to 2× the gen-0 MSE when the steps are equal; the model's independence assumption is exactly what re-encoding violates (the error of Q₂ is a deterministic function of e₁), so treat the bound, not the estimate, as the claim. The alternative to not re-encoding is a grid that is increasingly wrong for the drifted rows; which is worse is **unmeasured**. Nothing in the literature quantifies ‖Q₂(x̂₁) − x‖ [L, SUMMARY-B not-found #3; seg SUMMARY]. |
+| One-shot re-encode against a histogram-fitted grid | **[M] measured 2026-12-03** (`quant-adaptation.md` §3–4): the bound holds with 0 violations and is tight (max ratio 1.000; take the *max adjacent* step, the shape law's cells are asymmetric, and exclude saturated values); the expected cost is one more quantization step per re-encode, as the (Δ₁²+Δ₂²)/12 model predicts. The bound is **not** the right claim for the design: the recall cost is (−1.1 pp offline at the first refit, −0.1 pp in the tree). Original argument, kept for the record: let x be the original, x̂₁ = x + e₁ the stored reconstruction with per-dim step Δ₁, Q₂ the new grid with step Δ₂. Per dimension \|e₁\| ≤ Δ₁/2 and \|Q₂(x̂₁) − x̂₁\| ≤ Δ₂/2, so the re-encoded row satisfies \|x̂₂ − x\| ≤ (Δ₁ + Δ₂)/2 per dim: bounded once, and then anchored — it does not accumulate, unlike a refit. Under the usual uniform-noise model E[e₂²] ≈ (Δ₁² + Δ₂²)/12, i.e. up to 2× the gen-0 MSE when the steps are equal; the model's independence assumption is exactly what re-encoding violates (the error of Q₂ is a deterministic function of e₁), so treat the bound, not the estimate, as the claim. The alternative to not re-encoding is a grid that is increasingly wrong for the drifted rows; which is worse is **unmeasured**. Nothing in the literature quantifies ‖Q₂(x̂₁) − x‖ [L, SUMMARY-B not-found #3; seg SUMMARY]. |
 | GPTQ-style error feedback | Choose the new code per dimension to cancel the accumulated old error using a Hessian (second moments) of originals [L, 2210.17323]. Needs cross-dim covariance and sequential encoding; untested for ANN; would make the one-shot re-encode *not* a pure function of the reconstruction — breaks P4's simplicity. **[I]** |
-| Verdict | Histograms + QuantTree trigger: **adopt-now** (design). Moments PCA refit: **experiment** (build the accumulator, then a gate-0d-style rebuild with PCA from `(n, Σx, Σxxᵀ)`). One-shot re-encode: **experiment — the highest-value unknown** (E2). GPTQ feedback: **watch**. |
+| Measured (2026-12-03) | `quant-adaptation.md`. Trigger: χ² at ~48 k df fires on any shift (half-to-half within one corpus z 15–36) where the grid cost is nil (err ×1.001); gate on `expected_distortion(G_cur, H_X) / expected_distortion(G_X, H_X)`. One-shot re-encode: the bound `(reach₁ + reach₂)` holds (0 violations) and is tight (max ratio 1.000); the *expected* cost is one more quantization step per re-encode (offline: A's error +63 %, recall −1.1 pp at the first refit, −3.0 pp after three waves; tree at 10 M: error ×2.0, recall −0.08…−0.15 pp). Single grid loses for both the old and the new corpus; cohorts win. Extreme arm (two models, same texts, `llama-server`): the joint grid has 10× the new corpus's own error, A −3…−6 pp; cohorts stay at 0.92. Moments PCA: built; see D.10. |
+| Verdict | Histograms + trigger **adopt-now** (with the effect-size gate). One-shot re-encode: **bounded but not free — use it only to merge cohorts, never as the routine adaptation**. Cohorts (grid id per row/segment): **adopt as the design**. Moments PCA refit: **done, and better than the sample fit** (D.10). GPTQ feedback: **watch**. |
 
 ### D.8 Other literature that matters
 
@@ -275,7 +285,18 @@ What survives:
 | Why it is the right lever | At 4 bits, 25–37 % reconstruction-error differences move recall ≤ 0.07 pp [M, 0c]: the grid cannot buy recall. It can buy **bytes**, and at 1 B rows cold NVMe is the wall: a 256 B code that holds recall would be ~1.5× fewer leaf bytes per sweep. The 4-bit → 8-bit frontier and the 384 B → 256 B frontier are the two ends of the same curve, currently unmapped on cohere10m (`companding §7.F` asked for the 8-bit ceiling first; still not measured). |
 | Carried state | Selection is a function of per-dimension statistics (discrimination / variance / histogram) of originals ⇒ separable, refit-exact. Codes of dropped dims are simply absent; re-encode from codes stays exact. No new per-row field. Dimension set is lineage metadata (changing it = full re-encode from reconstructions = D.7's one-shot bound). |
 | Risks / dead end if | The 4-bit decoded ceiling (0.92–0.95) collapses when any meaningful share of dims is dropped; "discrimination" is not predictable from variance (PC0 has all the variance and no information). |
-| Verdict | **experiment — the highest-leverage grid experiment that is still open.** First: `spike_decoded_ceiling` recall vs bytes for raw-dim selection k ∈ {768, 640, 512, 384, 256} at 4 bits, and 4/5/6/8-bit uniform on full dims, on cohere10m then arxiv1m. |
+| Measured (2026-12-03) | `quant-frontier.md`. Best implementable point under 384 B: 640 × 4 bits (320 B) at **−4.3 pp**; 512 × 4 (256 B) −9.6 pp. Bits on fewer dims lose at every byte budget (384 B: 4b×768 0.933, 6b×512 0.823, 8b×384 0.754). The pair-flip rule beats second-moment selection by 1.7–3.1 pp while its reconstruction error is up to 2.9× higher. 8-bit ceiling 0.988 vs 4-bit 0.933. |
+| Verdict | **closed** — 384 B is the smallest scalar code within 0.3 pp of today's ceiling on cohere10m; no engine support for codes on a dimension subset. One corpus; arxiv1m unmeasured. |
+
+### D.10 Routing basis: the sample fit is a weak sketch (measured 2026-12-03)
+
+| | |
+|---|---|
+| Finding | `compute_pca_rotation_public` is a randomized projection (p = k+16 = 144 Gaussian directions, no power iterations). On cohere10m its first row holds 7.8 % of the sample variance where PC0 holds 52.4 %; its top-32 rows capture **10.7 %** of the variance, the exact top-32 **63.0 %**. The build log's "variance explained" was computed from the sketch's pseudo-eigenvalues (73.9 % reported); it now measures the share on the sample. [M, `quant-adaptation.md` §5] |
+| Effect | Same codes, same grid (anchored gen0, reconstructions bit-identical), only the basis differs: recall@10 0.9430 / 0.9810 / 0.9945 → **0.9771 / 0.9941 / 0.9985** at f = 0.05 / 0.1 / 0.2 (+3.4 / +1.3 / +0.4 pp), QPS within spread. f = 0.05 with the exact basis ≈ f = 0.1 with the sketch: half the probed leaves at equal recall. [M] |
+| Basis | `--pca-from-moments`: cov = Σxxᵀ/n − μμᵀ from `MomentAccumulator` of all 10 M originals → Jacobi. The moments-vs-sample difference is nil (63.04 % vs 62.96 % captured on the other's covariance); what matters is exact vs sketched. |
+| Basis change | Routing + plane derived from reconstructions under the moments basis (M0d): −0.04 pp at f = 0.1, +0.14 pp at f = 0.05 vs from originals (M0o). The −0.3…−0.45 pp of gate 0d came from refitting the basis on reconstructions, not from deriving routing from them. [M] |
+| Verdict | **experiment → adopt (follow-up plan).** One corpus. Make an exact PCA the default routing basis (moments path, or a corrected sample fit), and re-check the A3/A4 carry semantics: a basis change is a routing change, carried centroids are basis-specific. |
 
 ---
 
@@ -288,9 +309,9 @@ kurtosis 1.0 vs 35.3 [M, companding §1]). Costs are box-hours on the 9950X,
 
 | # | Experiment | Hypothesis | Harness | Success criterion | Cost |
 |---|---|---|---|---|---|
-| 1 | **Bytes/recall frontier** (D.9 + 8-bit ceiling) | The grid cannot buy recall at 4 bits but can buy bytes: there is a point below 384 B/row with recall within noise of today's. | `spike_decoded_ceiling` / `spike_bits_elbow` on a cohere10m sample: raw-dim selection k ∈ {768, 640, 512, 384, 256} at 4 bits (selection by per-dim discrimination measured against exact neighbours, not variance); full-dim 4/5/6/8-bit uniform and `scalar_shape`; then arxiv1m. | A recall-vs-bytes curve. If no k < 768 is within 0.3 pp of 384 B → close D.9 and D.5 for good. If 8-bit ≈ 4-bit + ≤0.5 pp → all accuracy work on the grid stops. | hours |
-| 2 | **Adaptation machinery + one-shot re-encode bound** (D.7) | Refit from originals' histograms and re-encode once against the new grid is bounded and then anchored; drift detection on ingest histograms works. | 1 M chain: gen0 → anchored gen; then refit grid from a shifted histogram (simulated drift), re-encode, 3 more anchored generations; QuantTree χ² on an ingest stream with an injected shift. Score recon L2², flips vs gen-0 result set, recall. | Error after the one-shot ≤ (Δ₁+Δ₂)/2 per dim and flat afterwards; trigger fires within one window of the shift with few false alarms. | 1 day |
-| 3 | **Moments-based PCA refit** (D.7) | A PCA basis refit from `(n, Σx, Σxxᵀ)` of originals equals a from-originals refit, and carrying it loses nothing. | Gate-0d style rebuild at 10 M with the basis from moments; compare to A3/A4. | Recall within noise of A4 (0.9833 at f=0.1). Storage of moments per segment bounded (or Frequent Directions). | 1–2 days |
+| 1 | **Bytes/recall frontier** (D.9 + 8-bit ceiling) | … | **done** — `spike_frontier`, cohere10m: `quant-frontier.md`. | No point < 384 B within 0.3 pp (best: 640×4b, −4.3 pp) → D.9 closed. 8-bit is +5.5 pp over 4-bit (the stop rule did not fire). | done |
+| 2 | **Adaptation machinery + one-shot re-encode bound** (D.7) | … | **done** — `spike_adapt` (culturax en→ru→de→es→fr), `hist_merge`, tree S6: `quant-adaptation.md` §2–4. | Bound holds (0 violations). Trigger fires, but needs an effect-size gate. Single grid: A −3.0 pp after 3 waves → **cohorts**. Tree: −0.1 pp. | done |
+| 3 | **Moments-based PCA refit** (D.7) | … | **done** — `spike_moments_pca`, M0o / M0d trees: `quant-adaptation.md` §5. | Passed: 0.9941 vs A4 0.9833 at f=0.1 — because the *sample* fit is a weak sketch (D.10). Basis change from reconstructions costs ≤0.15 pp. | done |
 | 4 | **Flip-rate audit** (method, P8) | Baseline flip rate of `scalar_shape` int4 on cohere10m with exact neighbours. | Method of 2609.09854 on a 100 k-row candidate pool. | A baseline number (lit: 2.1 % all, 10.1 % hardest fifth at int4) to judge every later variant. | hours |
 | 5 | **Per-leaf affine correction inside segments** (D.6) — only if a workload needs recall above the 4-bit ceiling | With membership carried it is a fixed point. | 3+ generations at 10 M with `--carry-membership`. | No drift; recall +≤0.1 pp for +50 % scan CPU. | 1 day |
 
@@ -334,11 +355,11 @@ Merged from `grid-2026-12/SUMMARY-A.md`, `SUMMARY-B.md`, `seg-2026-12/SUMMARY.md
 and gates 0b–0d. Honest status: none of these has a number.
 
 **Ours (unmeasured)**
-1. Any re-encode against a *new* grid from a 4-bit reconstruction; the (Δ₁+Δ₂)/2 bound is an argument only (E2).
-2. A moments-based PCA refit and its recall cost versus a from-originals PCA (0d: reconstruction-fitted PCA costs 0.3–0.45 pp; `(n, Σx, Σxxᵀ)` not built).
+1. ~~Any re-encode against a *new* grid from a 4-bit reconstruction~~ — measured: `quant-adaptation.md` §3–4 (bound holds and is tight; expected cost one more step per re-encode). Still open: its cost for `local_*` families and for rows that move leaves at the same time.
+2. ~~A moments-based PCA refit~~ — built and measured (`quant-adaptation.md` §5); the open question it opened: an exact PCA on a second corpus, and why the sketch was good enough to go unnoticed.
 3. Whether 25–37 % recon-error advantages ever show in recall (lower f, larger k, rerank on reconstruction, less common direction).
 4. `local_scalar` anchored with membership carried, ≥ 3 generations at 10 M.
-5. The 8-bit / 6-bit decoded ceiling on cohere10m (`spike_bits_elbow` was last run on dbpedia-1536).
+5. ~~The 8-bit / 6-bit decoded ceiling on cohere10m~~ — 0.988 / 0.973 vs 0.933 at 4 bits (`quant-frontier.md`).
 6. Distribution of per-row 4-bit error: which rows/segments are "hard" and would an 8-bit tier for the hardest x % pay.
 7. Cost of carrying `(n, Σx, Σxxᵀ)` per segment (2.4 MB/leaf at 768-d) and whether Frequent Directions is needed.
 8. Behaviour of `pq` / `prq` / `anisotropic_pq` under anchoring; generality beyond Cohere (arxiv1m pending).
