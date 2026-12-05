@@ -36,6 +36,7 @@
 
 #include "quant/pq_quantizer.hpp"
 #include "quant/moment_accumulator.hpp"
+#include "quant/histogram_accumulator.hpp"
 #include "simd_kernels.hpp"
 
 #include <cmdline/cmdline.h>
@@ -2524,6 +2525,94 @@ int cmd_trace(int argc, char* argv[]) {
     return 0;
 }
 
+// drift-check: query-vs-corpus drift canary (quant-adaptation.md).
+// Compare the marginals of a recent query/ingest sample against the
+// corpus histogram captured at build (--hist-out, SQHG). A fired score
+// is the signal to investigate a rebuild/refit — not to act on alone.
+int cmd_drift_check(int argc, char* argv[]) {
+    cmdline::parser p;
+    p.add<std::string>("reference", 0,
+        "Corpus marginal histogram (SQHG v1, from build-tree --hist-out)",
+        true);
+    p.add<std::string>("recent", 0,
+        "Recent sample (.fbin): queries or a recent ingest slice", true);
+    p.add<uint32_t>("bins", 0,
+        "Equal-probability bins per dim for the statistic", false, 64);
+    p.add<uint32_t>("null-rounds", 0,
+        "Null-distribution draws for threshold calibration", false, 64);
+    p.parse_check(argc, argv);
+
+    using sextant::HistogramAccumulator;
+    const auto ref_file = read_marginal_histogram(
+        p.get<std::string>("reference"));
+    const auto ref = ref_file.view();  // edges point into ref_file
+
+    sextant::FbinSource src(p.get<std::string>("recent"));
+    if (src.dim() != ref.dim) {
+        std::cerr << "drift-check: dim mismatch: reference " << ref.dim
+                  << " vs recent " << src.dim() << "\n";
+        return 1;
+    }
+    HistogramAccumulator acc(src.dim(), p.get<uint32_t>("bins") < 2 ? 2
+                                          : p.get<uint32_t>("bins"));
+    {
+        // First determine exact min/max edges over a full pass.
+        std::vector<float> lo(src.dim(), 0.0f), hi(src.dim(), 0.0f);
+        bool any = false;
+        sextant::Chunk c;
+        while (src.next(c)) {
+            if (!any) {
+                for (uint32_t d = 0; d < src.dim(); ++d) {
+                    lo[d] = hi[d] = c.vectors[d];
+                }
+                any = true;
+            }
+            for (uint64_t r = 0; r < c.count; ++r) {
+                const float* x = c.vectors + size_t(r) * src.dim();
+                for (uint32_t d = 0; d < src.dim(); ++d) {
+                    lo[d] = std::min(lo[d], x[d]);
+                    hi[d] = std::max(hi[d], x[d]);
+                }
+            }
+        }
+        if (!any) {
+            std::cerr << "drift-check: recent sample is empty\n";
+            return 1;
+        }
+        std::vector<float> edges(src.dim() * 2);
+        for (uint32_t d = 0; d < src.dim(); ++d) {
+            edges[2 * d] = lo[d];
+            edges[2 * d + 1] = hi[d] > lo[d] ? hi[d]
+                : lo[d] + 1e-30f;  // non-degenerate per dim
+        }
+        acc.set_edges(edges.data());
+        src.reset();
+        while (src.next(c)) acc.add_block(c.vectors, c.count);
+    }
+
+    const auto res = sextant::drift_score(
+        ref, acc.to_marginal(), p.get<uint32_t>("bins"),
+        p.get<uint32_t>("null-rounds"));
+    std::cout << "drift-check: reference=" << p.get<std::string>("reference")
+              << " recent=" << p.get<std::string>("recent") << "\n"
+              << "  dims_tested=" << res.dims_tested
+              << " bins=" << res.bins
+              << " df=" << res.df
+              << " chi2=" << res.chi2
+              << " threshold=" << res.threshold
+              << " z=" << res.z
+              << " fired=" << (res.fired ? "true" : "false") << "\n";
+    std::cout << (res.fired
+        ? "  DRIFT FIRED: the recent sample's marginals differ from the "
+          "indexed corpus beyond the calibrated false-alarm threshold. "
+          "Canary semantics (docs/quant-adaptation.md): investigate a "
+          "rebuild/refit — compare expected_distortion on the new "
+          "marginals before spending the re-encode. Do not refit on "
+          "reconstructions; rebuild from originals.\n"
+        : "  quiet: recent sample consistent with the indexed corpus.\n");
+    return res.fired ? 2 : 0;
+}
+
 int cmd_fsck(int argc, char* argv[]) {
     cmdline::parser p;
     p.add<std::string>("file", 0, "Tree index file", true);
@@ -3109,6 +3198,10 @@ void print_usage() {
               << "  tree-lineage  Print a tree's recorded provenance: built-from\n"
               << "              corpus, parent tree, carried pieces, PCA basis origin,\n"
               << "              reconstruction generation, coder tag. --file\n"
+              << "  drift-check Compare a recent sample's marginals against the corpus\n"
+              << "              histogram captured at build (--hist-out). Prints a\n"
+              << "              calibrated chi2 drift score; exit 2 when it fires.\n"
+              << "              Rebuild canary. --reference --recent --bins --null-rounds\n"
               << "  fsck       Check a tree index file. --repair rebuilds the bitmap/free-list.\n";
 }
 
@@ -3153,6 +3246,8 @@ int main(int argc, char* argv[]) {
             return cmd_tree_dump_decoded(sub_argc, sub_argv.data());
         } else if (cmd == "trace") {
             return cmd_trace(sub_argc, sub_argv.data());
+        } else if (cmd == "drift-check") {
+            return cmd_drift_check(sub_argc, sub_argv.data());
         } else if (cmd == "tree-lineage") {
             return cmd_tree_lineage(sub_argc, sub_argv.data());
         } else if (cmd == "fsck") {
