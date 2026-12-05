@@ -177,7 +177,15 @@ Stance A stands, with four changes the measurements forced
    sketch. Rulers do move STRICT top-10 (+1.5…+1.9 pp), which is why they
    are in the default.
 
-Still open from §3: lineage headers and the drift canary are not built;
-"never refit on reconstructions" is enforced by build flags, not by the
-engine; and no harness has run insert/delete/vacuum on a real tree (the
+Landed 2026-12-05 from §3: lineage headers (manifest `[lineage]` —
+built-from, parent tree, carried pieces, PCA basis origin, reconstruction
+generation, coder tag; `tree-lineage` CLI + fsck line) and the drift
+canary (`sextant drift-check` — `quant::drift_score` over the build
+`--hist-out` SQHG vs a recent sample, exit 2 on fire); "never refit on
+reconstructions" is now engine-enforced (`BuildConfig::
+training_input_is_reconstructions`; global families throw at train
+unless anchored / fitted from a histogram of originals, local families
+throw at flush on an unanchored leaf — mutation split refits remain the
+documented exception). Still open: no harness has run
+insert/delete/vacuum on a real tree (the
 library has the paths, the CLI does not).

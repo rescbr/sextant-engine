@@ -308,3 +308,21 @@ with its own grid.
 | Moments PCA (lever 3) | Built. Its basis is *better* than today's by +3.4 / +1.3 pp at f = 0.05 / 0.1, because today's sample fit is a weak sketch; a basis change derived from reconstructions costs ≤ 0.15 pp. Follow-up plan: exact PCA as the default. |
 | Local rulers | `local_scalar` (global shape law + a per-leaf fp16 ruler) is the local-adaptation candidate: at parity in search CPU with the global family since the fused rerank (2026-12-04), and a ruler fitted from a leaf's own ingest histogram needs no trigger and no re-encode. Unmeasured: whether its −37 % reconstruction error shows in recall (there is no extra rerank tier in the tree; the question is strict top-10 vs shortlist containment), and the membership-carried fixed point at 10 M (D.6). |
 | Not measured | Plane-row bit flips for the basis change (the tree number is in §5.2); `local_*` families under a grid refit; a second corpus for the PCA result; the extreme arm in the tree (it would need a gemma-coded cohere-sized tree). |
+
+## §9. Drift canary in the CLI (2026-12-05)
+
+`drift_score` is exposed as `sextant drift-check --reference <corpus.sqhg>
+--recent <sample.fbin> [--bins 64] [--null-rounds 64]`. The reference is the
+marginal histogram captured at build (`build-tree --hist-out`, SQHG v1); the
+recent sample is a query batch or a fresh ingest slice. Prints
+`dims_tested / df / chi2 / threshold / z / fired`; **exit 2 when fired**, so
+an ingest pipeline can gate on it.
+
+Canary semantics (§1 of this document): `fired` is an *investigate* signal,
+not a refit order — pair it with the `expected_distortion` ratio before
+spending a re-encode. Whatever the response, never refit on reconstructions:
+rebuild from originals (the engine now hard-fits-refuses such builds; see
+`quantization-base.md` P2 enforcement). Note the score compares *corpus*
+marginals to the sample: a genuinely different query population fires even
+when the index is healthy — that is the point (the index serves that
+population with a grid fitted on a corpus it no longer matches).
