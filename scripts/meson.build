@@ -129,6 +129,24 @@ dbg_plane_row = executable('dbg_plane_row',
     dependencies: sextant_dep,
 )
 
+dbg_nib_diff = executable('dbg_nib_diff',
+    'dbg_nib_diff.cpp',
+    include_directories: [engine_inc, src_inc, third_party_inc],
+    dependencies: sextant_dep,
+)
+
+dbg_lane_split = executable('dbg_lane_split',
+    'dbg_lane_split.cpp',
+    include_directories: [engine_inc, src_inc, third_party_inc],
+    dependencies: sextant_dep,
+)
+
+dbg_leaf_rank = executable('dbg_leaf_rank',
+    'dbg_leaf_rank.cpp',
+    include_directories: [engine_inc, src_inc, third_party_inc],
+    dependencies: sextant_dep,
+)
+
 plane_selftest = executable('plane_selftest',
     'plane_selftest.cpp',
     include_directories: [engine_inc, src_inc, third_party_inc],

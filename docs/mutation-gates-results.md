@@ -80,6 +80,98 @@ self-retrieval after forced splits on 16-dim data). The
 rebuild-from-corpus step recovers to ~0.90 of static — mutation drift
 is (mostly) reversible by rebuilding from the survivors.
 
+## 2026-12-05 tier-0a — root cause found and fixed
+> Branch `tier0a-proposal-calibration` (worktree `sextant-engine-t0a`).
+> Supersedes finding 2's "leading hypothesis" below: the drift was NOT
+> an order-statistic calibration problem — it was two data-path bugs in
+> the mutated plane layout. Diagnosed with
+> `scripts/dbg_leaf_rank` (per-leaf stage-1 max scores / true-leaf rank
+> distribution for a fixed query set, static vs mutated),
+> `scripts/dbg_lane_split` (per-leaf max split by lane cohort: original
+> vs appended slots), and `scripts/dbg_nib_diff` (survivor code
+> drift); work artifacts under `/mnt/sextant/culturax1m/mutation-t0a/`.
+
+### Diagnosis
+
+Stage-1 GT-top-10 coverage of the f=0.1 probed-leaf set (dbg_leaf_rank,
+300 en queries, T2): static **0.937** → post-insert **0.594** →
+post-delete **0.131** — tracking the recall curve exactly (necessary
+condition; stage-2 adds the rest).
+
+Two mechanisms, both in the mutation commit path:
+
+1. **v1 blob addressing goes stale at the first commit.** The v1 blob's
+   leaf-major block offsets are frozen at build time; the sweep binds
+   them against the CURRENT leaf counts. After any count-changing
+   commit, every leaf after the first mutated one reads its NEIGHBOR's
+   plane rows. Meanwhile `insert_batch`'s `old_plane_bytes` was gated on
+   `lh->plane_offset != 0` — zero for v1 leaves — so the leaf's own
+   region was left ZERO-FILLED: every original row's sign codes
+   erased (dbg_lane_split: nibble popcount 0.000/4 on original lanes,
+   1.998/4 on appended lanes; appended Italian lanes scored up to 5x
+   the (destroyed) original max against en queries). Vacuum-only
+   commits change no counts and rewrite no leaf plane regions — which
+   is exactly why they were recall-neutral.
+2. **Decode-noise re-encode.** delete/vacuum/split re-encoded survivor
+   plane rows from DECODED leaf vectors: dbg_nib_diff measured 2.65%
+   sign-bit flips vs the original codes ≈ ~5% per-row score shift —
+   larger than the leaf-max statistic's ~3% cross-leaf dynamic range
+   (CV 0.034), so the ranking collapsed to noise (coverage ~0.14 ≈
+   random).
+
+The order-statistic hypothesis (finding 2) was refuted as the primary
+cause: per-leaf mean maxima shift only ±2-5% after inserts, with no
+correlation to insert density; appended float-exact lanes are benign
+once the original codes survive.
+
+### Fix (all in src/tree/ivf_tree_mutate.cpp)
+
+- `plane_rows_src_`: verbatim plane-row source per leaf (leaf extent,
+  else the parsed v1 blob) — insert/delete/split carry instead of
+  zero-fill / decode-re-encode (`carry_plane_rows` nibble compaction).
+- `migrate_plane_v2_` (runs in `commit_mutable_`): one-time v1→v2
+  migration — every still-blob-only leaf gets its region appended
+  verbatim, then the plane header flips to the v2 layout (with
+  blocks_bytes/n_blocks/alpha zeroed per parse validation) and the
+  in-memory plane is re-parsed so the same writable handle sweeps
+  correctly. Unmutated trees never migrate: static search is
+  bit-identical (sha256 of row-id:distance results at f=0.1/0.5/1.0 on
+  T2 static matches main's build byte-for-byte).
+- Regression tests: `CApiMutation.PlaneCarryAndV2MigrationOnInsert`
+  (fails pre-fix: codes zero-filled, no migration) and
+  `CApiMutation.PlaneRecallHoldsAfterSkewedInsert`.
+
+### New drift curve (gate 2, T2, strict recall@10, f=0.1)
+
+| step                       | it recall@10 | en recall@10 | old en |
+|----------------------------|-------------|--------------|--------|
+| static (gate 0)            | —           | **0.886**    | 0.886  |
+| +10k Italian               | 0.055       | **0.886**    | 0.693  |
+| +20k                       | 0.096       | **0.886**    | 0.450  |
+| +30k                       | 0.148       | **0.884**    | 0.383  |
+| +40k                       | 0.186       | **0.884**    | 0.479  |
+| +50k                       | 0.223       | **0.883**    | 0.439  |
+| + delete 10k base + vacuum | 0.224       | **0.883**    | 0.429  |
+
+it recall rises monotonically; deleted_rows_returned = 0; counts
+correct after every step. Gate 0b (cohere100k, splits fire): static
+0.923, +5k splits **0.923**, +10k **0.922**, delete+vacuum **0.919**
+(pre-fix 0.78/0.79/0.81 — the gap there was the same stale-addressing
+collapse on the in-memory handle), rebuild-from-corpus 0.903.
+
+### Compatibility
+
+- Unmutated trees: untouched (no migration runs without a mutation
+  commit; static bit-identity verified).
+- Trees mutated by PRE-fix builds carry zero-filled/re-encoded plane
+  regions — the data is unrecoverable from the tree; rebuild from
+  corpus (or re-attach plane) to restore stage-1 ranking. Post-fix
+  mutations of such trees keep whatever codes they carry.
+- The dead v1 blob extent stays in the file after migration (dead
+  space; reclaim deferred).
+- Deferred (timing-sensitive): QPS cost of per-leaf plane regions vs
+  the blob at scale; vacuum-page reclaim.
+
 ## Findings
 
 1. **Mutation data path is correct.** Counts, persistence across
