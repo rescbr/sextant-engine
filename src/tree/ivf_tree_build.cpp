@@ -647,7 +647,8 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
     // carried basis, and a non-pca carry arm keeps its previous refit),
     // or supplied (--pca-from-moments), or PCA routing is disabled.
     const bool want_moments_basis =
-        !ctx.pca_disabled && !cfg.moments_in && !cfg.carry_routing;
+        !ctx.pca_disabled && !cfg.moments_in && !cfg.carry_routing &&
+        !cfg.legacy_sketch_pca;
     std::unique_ptr<MomentAccumulator> basis_moments;
     MomentAccumulator* moments_acc = cfg.moments_out;
     if (want_moments_basis) {

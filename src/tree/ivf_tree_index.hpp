@@ -224,6 +224,11 @@ public:
         // (`--pca-from-moments`).
         MomentAccumulator* moments_out = nullptr;
         const MomentAccumulator* moments_in = nullptr;
+        // Escape hatch / A-B arm: take the basis from the randomized 20k
+        // sketch (`compute_pca_rotation_public`, pre-2026-12-04 default)
+        // instead of the exact moments PCA. Off by default
+        // (`--legacy-sketch-pca`).
+        bool legacy_sketch_pca = false;
         Schema filter_schema;        // empty = no filter columns (today's behavior)
 
         /// Filter column data (Phase C). When non-empty, filter column values

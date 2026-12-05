@@ -302,6 +302,11 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
     p.add("io-stats", 0,
         "Print the access-layer I/O counters of the inputs read (bytes, "
         "over-read, in-flight, latency, ZFS direct/arc bytes).");
+    p.add("legacy-sketch-pca", 0,
+        "Take the routing PCA basis from the OLD randomized 20k-sample "
+        "sketch (pre-2026-12-04 default; top-32 rows captured 10.7% of the "
+        "variance vs 63% exact) instead of the exact moments PCA. A/B arm "
+        "and emergency fallback only.");
     p.add("no-plane-attach", 0,
           "Skip the default routing-plane attachment (b1g). The plane adds "
           "16 B/vector and buys ~+17% cold QPS at iso-recall (validated on "
@@ -696,6 +701,7 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
     BuildResult result;
     const std::string payload_col = p.get<std::string>("payload-col");
     cfg.bitmap_pages = p.get<uint32_t>("bitmap-pages");
+    cfg.legacy_sketch_pca = p.exist("legacy-sketch-pca");
     if (!payload_col.empty()) {
         if (!fdat_path.empty()) {
             std::cerr << "build-tree: --payload-col and --filter-data are "
