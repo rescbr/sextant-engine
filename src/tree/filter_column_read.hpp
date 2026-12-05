@@ -233,11 +233,37 @@ inline void append_filter_rows(
         auto& d = dst[c];
         d.type = col.type;
 
-        // Nullable columns: carry the per-row null flags over.
-        if (col.nullable && !s.null_mask.empty()) {
-            for (uint32_t idx : indices) {
-                d.null_mask.push_back(idx < s.null_mask.size()
-                                          ? s.null_mask[idx] : 0);
+        // Nullable columns: carry the per-row null flags over. The dst
+        // mask must always end up with EXACTLY (dst_rows + indices.size())
+        // entries — when either side lacks a mask, treat its rows as
+        // non-NULL (0), matching write_filter_columns' memset-0 fallback.
+        if (col.nullable) {
+            size_t dst_rows = 0;
+            switch (col.type) {
+                case ColumnType::String:
+                    dst_rows = d.str_offsets.size();
+                    break;
+                case ColumnType::Set:
+                    dst_rows = d.set_counts.size();
+                    break;
+                default:
+                    dst_rows = d.fixed_data.size() /
+                               column_type_width(col.type);
+                    break;
+            }
+            const size_t old_rows = dst_rows;
+            const bool s_has = !s.null_mask.empty();
+            const bool d_has = !d.null_mask.empty();
+            if (dst_rows == 0 && !s_has && !d_has) {
+                // Both empty: stay empty (write path memsets).
+            } else {
+                d.null_mask.resize(dst_rows + indices.size(), 0);
+                for (uint32_t k = 0; k < indices.size(); ++k) {
+                    const uint32_t idx = indices[k];
+                    d.null_mask[old_rows + k] =
+                        (s_has && idx < s.null_mask.size())
+                            ? s.null_mask[idx] : 0;
+                }
             }
         }
 

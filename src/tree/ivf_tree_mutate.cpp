@@ -606,6 +606,27 @@ void IVFTreeIndex::commit_mutable_(PageAllocator& alloc,
         n_vectors_disk_ = manifest_.n_vectors;
     }
 
+    // Rewrite the cardinality blob when insert_batch updated the table.
+    // Same ordering discipline as the manifest rewrite: allocate + write
+    // BEFORE alloc.flush_bitmap.
+    if (card_dirty_ && !card_table_.empty()) {
+        auto blob = card_table_.serialize();
+        const uint32_t c_npg = static_cast<uint32_t>(
+            (blob.size() + kPageSize - 1) / kPageSize);
+        const PageId c_page = alloc.alloc_extent(file_, c_npg);
+        {
+            std::vector<uint8_t> b(static_cast<size_t>(c_npg) * kPageSize, 0);
+            std::memcpy(b.data(), blob.data(), blob.size());
+            file_.write_pages(c_page, c_npg, b.data());
+        }
+        const PageId old_c = superblock_.cardinality_page();
+        const uint32_t old_c_pg = superblock_.cardinality_pages();
+        if (old_c != kInvalidPage)
+            alloc.free_extent(file_, old_c, old_c_pg);
+        superblock_.set_cardinality(c_page, c_npg);
+        card_dirty_ = false;
+    }
+
     alloc.flush_bitmap(file_);
     superblock_.set_leaf_table(lt_page, lt_npg);
     superblock_.set_n_pages(file_.num_pages());
@@ -616,6 +637,17 @@ void IVFTreeIndex::commit_mutable_(PageAllocator& alloc,
     alloc.clear_free_list();
     reload_after_commit_();
 }
+
+namespace {
+// Canonical filter-region base for a leaf: the header offset when set
+// (mutation commits round the region up to 4 so the packed u32 arrays in
+// the layout stay aligned), else the geometry offset (build leaves).
+inline uint64_t filter_base_of(const TreeLeafHeader* lh,
+                               const LeafGeometry& geo) {
+    return (lh->filter_columns_offset != 0) ? lh->filter_columns_offset
+                                            : geo.filter_offset;
+}
+}  // namespace
 
 // ===========================================================================
 // split_leaf_: k-means(K=2) split of an oversized leaf.
@@ -695,8 +727,12 @@ uint32_t IVFTreeIndex::split_leaf_(uint32_t leaf_id, PageAllocator& alloc) {
             old_rids[i] = load_rowid(rb, i);
     }
     if (has_filter) {
-        read_filter_columns(old_buf.data() + old_geo.filter_offset, count,
-                            manifest_.schema, old_filter_cols);
+        read_filter_columns(old_buf.data() +
+                                filter_base_of(
+                                    reinterpret_cast<const TreeLeafHeader*>(
+                                        old_buf.data()),
+                                    old_geo),
+                            count, manifest_.schema, old_filter_cols);
     }
 
     // 5. Helper lambda to write a new leaf from a group of vector indices.
@@ -712,11 +748,17 @@ uint32_t IVFTreeIndex::split_leaf_(uint32_t leaf_id, PageAllocator& alloc) {
             fcb = filter_columns_bytes(gc, manifest_.schema, group_filter_cols);
         }
 
+        TreeLeafHeader sized = *reinterpret_cast<const TreeLeafHeader*>(
+            old_buf.data());
+        sized.count = gc;
+        const LeafGeometry sized_geo = coder_->geometry(&sized);
+        const uint64_t new_fbase = align4(sized_geo.filter_offset);
+        const uint64_t plane_off0 =
+            plane_ ? align64(new_fbase + fcb) : 0;
         const uint64_t split_plane_bytes =
-            plane_ ? align64(plane_region_bytes(plane_->meta(), gc)) : 0;
+            plane_ ? plane_region_bytes(plane_->meta(), gc) : 0;
         const uint32_t npg = static_cast<uint32_t>(
-            (coder_->extent_bytes(gc, summary_size, fcb) +
-             split_plane_bytes + kPageSize - 1) / kPageSize);
+            (plane_off0 + split_plane_bytes + kPageSize - 1) / kPageSize);
         std::vector<uint8_t> nb(static_cast<size_t>(npg) * kPageSize, 0);
 
         // Header + summary.
@@ -764,11 +806,17 @@ uint32_t IVFTreeIndex::split_leaf_(uint32_t leaf_id, PageAllocator& alloc) {
         coder_->encode_group(gin, nb.data());
 
         // Filter column data (after row_ids) at the coder's geometry offset.
-        const LeafGeometry new_geo = coder_->geometry(nlh);
+        // Summary: recomputed eagerly from the group's rows (the verbatim
+        // parent-summary copy would be OR-monotone safe, but exact min/max
+        // + blooms keep insert-triggered splits under-proposal-free).
         if (has_filter && fcb > 0) {
-            nlh->filter_columns_offset = new_geo.filter_offset;
-            write_filter_columns(nb.data() + new_geo.filter_offset, gc,
+            nlh->filter_columns_offset = static_cast<uint32_t>(new_fbase);
+            write_filter_columns(nb.data() + new_fbase, gc,
                                  manifest_.schema, group_filter_cols);
+            if (summary_size > 0)
+                write_filter_summary(nb.data() + leaf_filter_offset(),
+                                     summary_size, manifest_.schema, gc,
+                                     group_filter_cols);
         } else {
             nlh->filter_columns_offset = 0;
         }
@@ -782,19 +830,14 @@ uint32_t IVFTreeIndex::split_leaf_(uint32_t leaf_id, PageAllocator& alloc) {
             uint64_t old_plane_bytes = 0;
             const uint8_t* old_plane =
                 plane_rows_src_(leaf_id, old_buf, &old_plane_bytes);
-            auto* plh = reinterpret_cast<TreeLeafHeader*>(nb.data());
-            const LeafGeometry gg = coder_->geometry(plh);
-            const uint64_t plane_off = align64(
-                (fcb > 0) ? nlh->filter_columns_offset + fcb
-                          : gg.rowids_offset +
-                                static_cast<uint64_t>(gc) * sizeof(RowId));
+            const uint64_t plane_off = plane_off0;
             uint8_t* region = nb.data() + plane_off;
             if (old_plane) {
                 carry_plane_rows(plane_->meta(),
                                  plane_->debug_block_bytes(), old_plane,
                                  region, group);
             }
-            plh->plane_offset = static_cast<uint32_t>(plane_off);
+            nlh->plane_offset = static_cast<uint32_t>(plane_off);
         }
         nlh->header_crc = header_crc(nlh, offsetof(TreeLeafHeader, header_crc));
 
@@ -1018,6 +1061,150 @@ void IVFTreeIndex::add_child_to_parent_(uint32_t leaf_id, uint32_t new_leaf_id,
 }
 
 // ===========================================================================
+// widen_ancestor_summaries_: OR leaf filter summaries into ancestor
+// child-entry summaries after insert. The build writes these once from
+// the leaf summaries; insert recomputes leaf summaries eagerly but the
+// ancestors would otherwise stay at build-time min/max — the pruned DFS
+// would prune every leaf holding inserted out-of-range values (the
+// "summary-pruned DFS visited zero leaves" fallback). OR-merge only
+// grows ancestor summaries: an inserted value can never be pruned, and
+// stale entries left by deletes merely over-propose (recall-safe).
+// ===========================================================================
+
+bool IVFTreeIndex::widen_ancestor_summaries_() {
+    const uint16_t dim = manifest_.dim;
+    const uint32_t summary_size = manifest_.summary_size;
+    if (summary_size == 0 || manifest_.schema.n_filter_columns() == 0)
+        return false;
+
+    // Gather every leaf's fresh summary (leaf extents are current; splits
+    // rewrote them before this pass runs).
+    std::vector<std::vector<uint8_t>> leaf_summaries(leaf_table_.size());
+    for (uint32_t lid = 0; lid < leaf_table_.size(); ++lid) {
+        const auto& e = leaf_table_[lid];
+        if (e.page == kInvalidPage) continue;
+        std::vector<uint8_t> hdr(kPageSize);
+        file_.read_pages(e.page, 1, hdr.data());
+        auto& ls = leaf_summaries[lid];
+        ls.assign(hdr.data() + leaf_filter_offset(),
+                  hdr.data() + leaf_filter_offset() + summary_size);
+    }
+
+    bool any_changed = false;
+    // Iterative bottom-up-ish full pass: since depth <= 3, do depth+1
+    // passes of the simple per-node OR walk until no entry grows. Each
+    // pass recomputes every child-entry summary as the OR of its subtree's
+    // current entries/leaf summaries; entries only grow, so this converges
+    // monotonically (worst case depth+1 passes, each O(nodes × children)).
+    const uint32_t cesize = child_entry_size(dim, summary_size);
+    const uint32_t summary_off =
+        sizeof(ChildEntry) + dim * sizeof(float16_t);
+
+    // Internal nodes by BFS from the root (read via the FILE: splits may
+    // have relocated them in this same insert_batch), kept with their
+    // depth. Processing runs BOTTOM-UP per pass so each parent merges its
+    // children's post-merge entry summaries (the subtree OR) in the same
+    // pass; entries only grow, so a single bottom-up pass converges.
+    struct NodeLoc { PageId page; uint32_t pages; uint32_t depth; };
+    std::vector<NodeLoc> nodes;
+    nodes.push_back({superblock_.root_node_page(),
+                     superblock_.root_node_pages(), 0});
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const auto [page, pages, depth] = nodes[i];
+        std::vector<uint8_t> nb(static_cast<size_t>(pages) * kPageSize);
+        file_.read_pages(page, pages, nb.data());
+        const auto* nh = reinterpret_cast<const TreeNodeHeader*>(
+            nb.data());
+        const uint8_t* p = nb.data() + sizeof(TreeNodeHeader);
+        for (uint32_t j = 0; j < nh->n_children; ++j) {
+            const auto* ce = reinterpret_cast<const ChildEntry*>(p);
+            if (ce->child_page != kInvalidPage && !ce->is_leaf)
+                nodes.push_back({ce->child_page,
+                                 static_cast<uint32_t>(ce->child_pages),
+                                 depth + 1});
+            p += cesize;
+        }
+    }
+    std::stable_sort(nodes.begin(), nodes.end(),
+                     [](const NodeLoc& a, const NodeLoc& b) {
+                         return a.depth > b.depth;  // deepest first
+                     });
+
+    bool pass_changed = true;
+    for (int pass = 0; pass < 8 && pass_changed; ++pass) {  // slack
+        pass_changed = false;
+        for (const auto& [page, pages, depth] : nodes) {
+            std::vector<uint8_t> nb(
+                static_cast<size_t>(pages) * kPageSize);
+            file_.read_pages(page, pages, nb.data());
+            auto* nh = reinterpret_cast<TreeNodeHeader*>(nb.data());
+            uint8_t* p = nb.data() + sizeof(TreeNodeHeader);
+            bool changed = false;
+            for (uint32_t j = 0; j < nh->n_children; ++j) {
+                auto* ce = reinterpret_cast<ChildEntry*>(p);
+                if (ce->child_page != kInvalidPage) {
+                    uint8_t* esum = p + summary_off;
+                    if (ce->is_leaf) {
+                        const uint32_t lid = ce->child_page;
+                        if (lid < leaf_summaries.size() &&
+                            !leaf_summaries[lid].empty()) {
+                            std::vector<uint8_t> before(
+                                esum, esum + summary_size);
+                            merge_filter_summary(esum,
+                                                 leaf_summaries[lid].data(),
+                                                 summary_size);
+                            if (std::memcmp(before.data(), esum,
+                                            summary_size) != 0)
+                                changed = true;
+                        }
+                    } else {
+                        // Internal child: OR its entries' (post-merge)
+                        // summaries into this entry. The child node was
+                        // processed earlier in this pass (bottom-up), so
+                        // its entries already carry the fresh subtree.
+                        std::vector<uint8_t> nb2(
+                            static_cast<size_t>(ce->child_pages) *
+                            kPageSize);
+                        file_.read_pages(ce->child_page, ce->child_pages,
+                                         nb2.data());
+                        const auto* ch = reinterpret_cast<
+                            const TreeNodeHeader*>(nb2.data());
+                        const uint8_t* q = nb2.data()
+                            + sizeof(TreeNodeHeader);
+                        std::vector<uint8_t> sub(summary_size, 0);
+                        for (uint32_t c = 0; c < ch->n_children; ++c) {
+                            const auto* cce =
+                                reinterpret_cast<const ChildEntry*>(q);
+                            if (cce->child_page != kInvalidPage)
+                                merge_filter_summary(
+                                    sub.data(),
+                                    const_cast<uint8_t*>(q) + summary_off,
+                                    summary_size);
+                            q += cesize;
+                        }
+                        std::vector<uint8_t> before(esum,
+                                                    esum + summary_size);
+                        merge_filter_summary(esum, sub.data(), summary_size);
+                        if (std::memcmp(before.data(), esum,
+                                        summary_size) != 0)
+                            changed = true;
+                    }
+                }
+                p += cesize;
+            }
+            if (changed) {
+                nh->header_crc = header_crc(
+                    nh, offsetof(TreeNodeHeader, header_crc));
+                file_.write_pages(page, pages, nb.data());
+                pass_changed = true;
+            }
+        }
+        any_changed |= pass_changed;
+    }
+    return any_changed;
+}
+
+// ===========================================================================
 // update_internal_child_: update one child entry in an internal node
 // (used when a split's parent relocates and the grandparent's pointer
 // must follow).
@@ -1094,13 +1281,53 @@ int64_t IVFTreeIndex::debug_find_row(RowId row_id, uint32_t* slot_out) const {
 // insert_batch
 // ===========================================================================
 
-void IVFTreeIndex::insert_batch(const std::vector<InsertPoint>& points) {
+void IVFTreeIndex::insert_batch(const std::vector<InsertPoint>& points,
+                                const std::vector<ColumnData>& filter_cols) {
     if (points.empty()) return;
     require_writable_();
-    if (manifest_.schema.n_filter_columns() > 0) {
-        throw Error(ErrorCode::NotImplemented,
-            "insert_batch does not support filter columns yet "
-            "(insert-time filter-value append is not implemented)");
+    const bool has_filter = manifest_.schema.n_filter_columns() > 0;
+    if (has_filter) {
+        if (filter_cols.size() != manifest_.schema.columns.size())
+            throw Error(ErrorCode::InvalidParam,
+                "insert_batch: tree has filter columns; pass one ColumnData "
+                "per schema column via insert_batch(points, filter_cols) "
+                "(C ABI: sextant_insert_batch_filtered)");
+        for (const auto& c : filter_cols)
+            if (c.fixed_data.size() || c.str_offsets.size() ||
+                c.set_counts.size()) {
+                // Shape-checked below against points.size().
+            }
+        for (uint32_t ci = 0; ci < manifest_.schema.columns.size(); ++ci) {
+            const auto& col = manifest_.schema.columns[ci];
+            const auto& cd = filter_cols[ci];
+            const size_t need = points.size();
+            bool ok = true;
+            switch (col.type) {
+                case ColumnType::String:
+                    ok = cd.str_offsets.size() == need &&
+                         cd.str_lengths.size() == need;
+                    break;
+                case ColumnType::Set:
+                    ok = cd.set_counts.size() == need &&
+                         cd.set_offsets.size() == need;
+                    break;
+                default:
+                    ok = cd.fixed_data.size() ==
+                         need * column_type_width(col.type);
+                    break;
+            }
+            if (col.nullable && !cd.null_mask.empty() &&
+                cd.null_mask.size() != need)
+                ok = false;
+            if (!ok)
+                throw Error(ErrorCode::InvalidParam,
+                    "insert_batch: filter column '" + col.name +
+                    "' does not hold exactly points.size() rows");
+        }
+    } else if (!filter_cols.empty()) {
+        throw Error(ErrorCode::InvalidParam,
+            "insert_batch: filter_cols given for a tree without filter "
+            "columns");
     }
     if (manifest_.schema.has_payload) {
         throw Error(ErrorCode::NotImplemented,
@@ -1143,15 +1370,53 @@ void IVFTreeIndex::insert_batch(const std::vector<InsertPoint>& points) {
         // independent and old tail lanes are zero-coded, so appended
         // rows take slots [old_count, new_count) without moving stored
         // rows).
+        // --- Filter column data: read old rows, append the batch's rows
+        // for this leaf (append_filter_rows keeps the exact build layout:
+        // fixed columns in schema order, then string, then set). The new
+        // filter bytes size the extent; the region sits at rowids end and
+        // the plane region follows it (align64). ---
+        uint64_t new_fcb = 0;
+        std::vector<ColumnData> leaf_cols;
+        if (has_filter) {
+            const LeafGeometry old_geo0 =
+                coder_->geometry(reinterpret_cast<const TreeLeafHeader*>(
+                    buf.data()));
+            if (lh->filter_columns_offset == 0)
+                throw Error(ErrorCode::CorruptIndex,
+                    "insert_batch: leaf " + std::to_string(leaf_id) +
+                    " has filter columns in the schema but a zero "
+                    "filter_columns_offset (pre-filter build?)");
+            read_filter_columns(buf.data() +
+                                    filter_base_of(lh, old_geo0),
+                                old_count, manifest_.schema, leaf_cols);
+            append_filter_rows(leaf_cols, filter_cols, manifest_.schema,
+                               indices);
+            new_fcb = filter_columns_bytes(new_count, manifest_.schema,
+                                           leaf_cols);
+        }
         uint64_t old_plane_bytes = 0;
         const uint8_t* old_plane = plane_
             ? plane_rows_src_(leaf_id, buf, &old_plane_bytes) : nullptr;
-        const uint64_t new_plane_bytes =
-            plane_ ? align64(plane_region_bytes(plane_->meta(), new_count))
-                   : 0;
+        // Extent sizing from the POST-insert geometry: the plane region
+        // starts at align64(filter_offset + filter_bytes); budget the
+        // extent from the plane's ACTUAL start (not from the unaligned
+        // filter end) so the encode below can never write past the
+        // allocation.
+        TreeLeafHeader sized = *lh;
+        sized.count = new_count;
+        const LeafGeometry sized_geo = coder_->geometry(&sized);
+        // Round the filter region up to 4: the packed u32 offsets/hashes
+        // arrays in write_filter_columns are stored typed (UBSAN-checked);
+        // geometry().filter_offset is only 2-aligned for odd-count
+        // local_scalar leaves. The header offset is authoritative for
+        // readers (see filter_base_of / LeafFilterLayout::from_geometry).
+        const uint64_t new_fbase = align4(sized_geo.filter_offset);
+        const uint64_t plane_off0 =
+            plane_ ? align64(new_fbase + new_fcb) : 0;
+        const uint64_t plane_bytes0 =
+            plane_ ? plane_region_bytes(plane_->meta(), new_count) : 0;
         const uint32_t new_npg = static_cast<uint32_t>(
-            (coder_->extent_bytes(new_count, summary_size, 0) +
-             new_plane_bytes + kPageSize - 1) / kPageSize);
+            (plane_off0 + plane_bytes0 + kPageSize - 1) / kPageSize);
 
         // Allocate the new buffer.
         std::vector<uint8_t> nb(static_cast<size_t>(new_npg) * kPageSize, 0);
@@ -1198,9 +1463,7 @@ void IVFTreeIndex::insert_batch(const std::vector<InsertPoint>& points) {
             ensure_plane_writer_();
             auto* plh = reinterpret_cast<TreeLeafHeader*>(nb.data());
             plh->count = new_count;  // geometry for the row_ids end
-            const LeafGeometry g2 = coder_->geometry(plh);
-            const uint64_t plane_off = align64(g2.rowids_offset +
-                static_cast<uint64_t>(new_count) * sizeof(RowId));
+            const uint64_t plane_off = plane_off0;
             uint8_t* region = nb.data() + plane_off;
             if (old_plane && old_plane_bytes > 0)
                 std::memcpy(region, old_plane, old_plane_bytes);
@@ -1214,11 +1477,26 @@ void IVFTreeIndex::insert_batch(const std::vector<InsertPoint>& points) {
             plh->plane_offset = static_cast<uint32_t>(plane_off);
         }
 
-        // --- Update leaf header ---
+        // --- Write filter column data + recompute the summary eagerly.
+        // Unlike delete (which marks summary_dirty and lets vacuum
+        // repair), insert appends values that can EXPAND a summary
+        // (new categories, out-of-range numerics) — recomputing from the
+        // full post-insert column data here closes the under-proposal
+        // window immediately (gate-2 filtered: zero false negatives). ---
         auto* nlh = reinterpret_cast<TreeLeafHeader*>(nb.data());
         nlh->count = new_count;
         nlh->extent_pages = new_npg;
-        nlh->filter_columns_offset = 0;
+        if (has_filter && new_fcb > 0) {
+            nlh->filter_columns_offset = static_cast<uint32_t>(new_fbase);
+            write_filter_columns(nb.data() + new_fbase,
+                                 new_count, manifest_.schema, leaf_cols);
+            if (summary_size > 0)
+                write_filter_summary(nb.data() + leaf_filter_offset(),
+                                     summary_size, manifest_.schema,
+                                     new_count, leaf_cols);
+        } else {
+            nlh->filter_columns_offset = 0;
+        }
         nlh->header_crc = header_crc(nlh, offsetof(TreeLeafHeader, header_crc));
 
         write_leaf_(leaf_id, nb, new_npg, alloc);
@@ -1227,6 +1505,44 @@ void IVFTreeIndex::insert_batch(const std::vector<InsertPoint>& points) {
     // Logical row count grows by the inserted rows (regardless of any
     // splits). commit_mutable_ persists it to the manifest blob.
     manifest_.n_vectors += points.size();
+
+    // --- Global CardinalityTable (Phase D selectivity). Update in lock
+    // step with the build's emission-phase accounting (NULLs skipped)
+    // and re-persist the blob at commit. Approximation, documented in
+    // docs/mutation-gates-results.md: capped columns stop admitting new
+    // keys (freq stays stale but overflowed=true makes the search fall
+    // back to 1/est_distinct instead of reporting absent), and the HLL
+    // estimate is not reserialized — recall correctness never depends on
+    // this table (it only steers selectivity); per-leaf summaries gate
+    // correctness. ---
+    if (has_filter && !card_table_.empty()) {
+        for (uint32_t ci = 0; ci < manifest_.schema.columns.size(); ++ci) {
+            const auto& col = manifest_.schema.columns[ci];
+            const auto& cd = filter_cols[ci];
+            for (uint32_t i = 0; i < points.size(); ++i) {
+                if (!cd.null_mask.empty() && cd.null_mask[i]) continue;
+                switch (col.type) {
+                    case ColumnType::String:
+                        card_table_.add_string(
+                            ci, std::string_view(
+                                    cd.str_data.data() + cd.str_offsets[i],
+                                    cd.str_lengths[i]));
+                        break;
+                    case ColumnType::Set:
+                        card_table_.add_set(
+                            ci, cd.set_counts.data(), cd.set_offsets.data(),
+                            cd.set_elem_lengths.data(), cd.set_elem_data.data(),
+                            i);
+                        break;
+                    default:
+                        card_table_.add_numeric(ci, detail::read_numeric(cd, i));
+                        break;
+                }
+            }
+        }
+        card_table_.grow_n_vectors(points.size());
+        card_dirty_ = true;
+    }
 
     // 5. Commit: rewrite leaf table blob, flush bitmap, commit superblock.
     commit_mutable_(alloc, /*structure_changed=*/false);
@@ -1256,6 +1572,16 @@ void IVFTreeIndex::insert_batch(const std::vector<InsertPoint>& points) {
             }
         }
         if (any_split) commit_mutable_(alloc, /*structure_changed=*/true);
+    }
+
+    // 7. OR-widen ancestor summaries (fresh leaf summaries upward) so the
+    // pruned DFS proposes leaves holding inserted out-of-range values.
+    // Runs AFTER any split commit and BEFORE a final commit whose
+    // reload_after_commit_ refreshes the resident routing nodes the
+    // search path reads.
+    if (has_filter && summary_size > 0) {
+        if (widen_ancestor_summaries_())
+            commit_mutable_(alloc, /*structure_changed=*/false);
     }
 
     const double dt = std::chrono::duration<double>(
@@ -1350,12 +1676,18 @@ void IVFTreeIndex::delete_batch(const std::vector<RowId>& row_ids) {
                - coder_->extent_bytes(count, summary_size, 0))
             : 0;
 
+        // Same sizing discipline as insert: budget from the plane's
+        // ACTUAL start (align64 of the post-compaction filter end).
+        TreeLeafHeader sized = *lh;
+        sized.count = new_count;
+        const LeafGeometry sized_geo = coder_->geometry(&sized);
+        const uint64_t new_fbase = align4(sized_geo.filter_offset);
+        const uint64_t plane_off0 =
+            plane_ ? align64(new_fbase + old_filter_bytes) : 0;
         const uint64_t del_plane_bytes =
-            plane_ ? align64(plane_region_bytes(plane_->meta(), new_count))
-                   : 0;
+            plane_ ? plane_region_bytes(plane_->meta(), new_count) : 0;
         const uint32_t new_npg = static_cast<uint32_t>(
-            (coder_->extent_bytes(new_count, summary_size, old_filter_bytes) +
-             del_plane_bytes + kPageSize - 1) / kPageSize);
+            (plane_off0 + del_plane_bytes + kPageSize - 1) / kPageSize);
         std::vector<uint8_t> nb_buf(static_cast<size_t>(new_npg) * kPageSize, 0);
 
         // Copy header + summary, then set the new count so geometry()
@@ -1380,11 +1712,11 @@ void IVFTreeIndex::delete_batch(const std::vector<RowId>& row_ids) {
         // --- Compact filter column data (remove deleted rows) ---
         if (old_filter_bytes > 0) {
             std::vector<ColumnData> old_cols;
-            read_filter_columns(buf.data() + old_geo.filter_offset, count,
-                                manifest_.schema, old_cols);
+            read_filter_columns(buf.data() + filter_base_of(lh, old_geo),
+                                count, manifest_.schema, old_cols);
             auto new_cols = select_filter_rows(old_cols, manifest_.schema,
                                                survivors);
-            write_filter_columns(nb_buf.data() + new_geo.filter_offset,
+            write_filter_columns(nb_buf.data() + new_fbase,
                                  new_count, manifest_.schema, new_cols);
         }
 
@@ -1403,12 +1735,7 @@ void IVFTreeIndex::delete_batch(const std::vector<RowId>& row_ids) {
             uint64_t old_plane_bytes = 0;
             const uint8_t* old_plane =
                 plane_rows_src_(leaf_id, buf, &old_plane_bytes);
-            const LeafGeometry gg = coder_->geometry(nlh);
-            const uint64_t plane_off = align64(
-                (old_filter_bytes > 0)
-                    ? nlh->filter_columns_offset + old_filter_bytes
-                    : gg.rowids_offset +
-                          static_cast<uint64_t>(new_count) * sizeof(RowId));
+            const uint64_t plane_off = plane_off0;
             uint8_t* region = nb_buf.data() + plane_off;  // zeroed
             if (old_plane) {
                 carry_plane_rows(plane_->meta(),
@@ -1419,6 +1746,8 @@ void IVFTreeIndex::delete_batch(const std::vector<RowId>& row_ids) {
         }
 
         // --- Update header ---
+        nlh->filter_columns_offset =
+            static_cast<uint32_t>(new_fbase);
         nlh->extent_pages = new_npg;
         nlh->summary_dirty = 1;  // summary is now stale (deleted rows)
         nlh->header_crc = header_crc(nlh, offsetof(TreeLeafHeader, header_crc));

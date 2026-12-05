@@ -41,7 +41,13 @@ LeafFilterLayout LeafFilterLayout::from_geometry(
     l.n_blocks = (l.count + l.codes_per_block - 1) / l.codes_per_block;
     l.codes = leaf_ptr + geo.codes_offset;
     l.row_ids_base = leaf_ptr + geo.rowids_offset;
-    l.filter_base = leaf_ptr + geo.filter_offset;
+    // The header offset is authoritative when set (mutation commits round
+    // the filter region up to 4 so the packed u32 arrays stay aligned;
+    // build leaves keep geometry parity). Fall back to geometry for
+    // legacy headers.
+    l.filter_base = leaf_ptr +
+        ((lh->filter_columns_offset != 0) ? lh->filter_columns_offset
+                                          : geo.filter_offset);
     return l;
 }
 

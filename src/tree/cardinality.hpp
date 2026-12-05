@@ -237,6 +237,9 @@ public:
 
     bool empty() const { return columns_.empty(); }
     uint64_t n_vectors() const { return n_vectors_; }
+    /// Mutation support: grow the denominator after insert_batch so
+    /// selectivity fractions stay consistent with the manifest count.
+    void grow_n_vectors(uint64_t n) { n_vectors_ += n; }
     uint32_t cap() const { return cap_; }
 
     /// Tracking mode of a schema column (Off if the column is unknown or

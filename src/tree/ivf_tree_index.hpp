@@ -656,8 +656,8 @@ public:
 
     /// A single point to insert: vector + row_id. Row ids are assigned
     /// sequentially from the manifest's live count by insert_batch;
-    /// filter values and payloads are not yet supported on the append
-    /// path (indexes with filter columns / payloads refuse insert).
+    /// payloads are not yet supported on the append path (payload-bearing
+    /// indexes refuse insert).
     struct InsertPoint {
         const float* vector;
         RowId row_id;
@@ -666,10 +666,20 @@ public:
     /// Insert a batch of points. Routes each to its nearest leaf, groups by
     /// leaf, grows each affected leaf once, appends codes/row_ids via the
     /// family's append_encode (frozen per-leaf quantizer state — never
-    /// refit), updates summaries (eager, OR-monotone), and commits. Leaves
-    /// that exceed 2×leaf_capacity after insertion are split (family
+    /// refit), recomputes the per-leaf filter summaries EAGERLY from the
+    /// full post-insert column data (exact min/max + blooms — no
+    /// under-proposal window), updates the global CardinalityTable and
+    /// re-persists its blob, and commits. Leaves that exceed
+    /// 2×leaf_capacity after insertion are split (family
     /// plan_split / encode_group).
-    void insert_batch(const std::vector<InsertPoint>& points);
+    ///
+    /// `filter_cols`: one ColumnData per schema filter column, each with
+    /// exactly points.size() rows aligned with `points` (same shapes as
+    /// the build's BuildConfig.filter_cols). Required (non-empty) when the
+    /// tree has filter columns; must be empty otherwise. NULL handling
+    /// follows ColumnData::null_mask (nullable columns only).
+    void insert_batch(const std::vector<InsertPoint>& points,
+                      const std::vector<ColumnData>& filter_cols = {});
 
     /// Delete a batch of row_ids: find (leaf, slot) by scanning row_id
     /// arrays, compact survivors via coder->compact, mark summary_dirty,
@@ -789,6 +799,7 @@ private:
     // commit_mutable_ (which rewrites the config blob).
     uint64_t n_vectors_disk_ = 0;
     CardinalityTable card_table_;  // per-value frequencies for selectivity (Phase D)
+    bool card_dirty_ = false;      // insert_batch touched card_table_ → rewrite blob at commit
     std::unique_ptr<PlaneIndex> plane_;  // stage-1 routing plane (optional)
     // v2 layouts: per-leaf plane-suffix offset, cached from the leaf
     // headers at open (the same pass that reads counts) — the sweep then
@@ -855,6 +866,13 @@ private:
                               const std::vector<float16_t>& cent0_fp16,
                               const std::vector<float16_t>& cent1_fp16,
                               uint32_t new_leaf_pages, PageAllocator& alloc);
+    /// Post-insert summary propagation: OR every leaf's (fresh) filter
+    /// summary into its ancestor child-entry summaries, bottom-up.
+    /// OR-monotone: ancestors only ever grow, so the pruned-DFS proposal
+    /// set is a superset of the true matches (over-proposal = recall-safe
+    /// under-proposal never occurs). Returns true when any node changed.
+    bool widen_ancestor_summaries_();
+
     void update_internal_child_(PageId node_page, uint32_t node_pages,
                                 uint32_t slot, PageId new_child_page,
                                 uint32_t new_child_pages,
