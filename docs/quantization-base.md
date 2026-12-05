@@ -1,6 +1,6 @@
 # Quantization base — the "quantvec DB" design document
 
-**Status: design document (2026-12-03), revised after the measurement pass of the same day. DEFAULT DECIDED 2026-12-04: `local_scalar` (per-leaf rulers on the shape law) + exact PCA basis — see §C.0; not yet the engine's built-in default.**
+**Status: design document (2026-12-03), revised after the measurement pass of the same day. DEFAULT DECIDED AND SHIPPED 2026-12-04: `local_scalar` (per-leaf rulers on the shape law) + exact PCA basis (moments of the build input → Jacobi) are the engine's built-in defaults — see §C.0 and `exact-pca-handoff.md`.**
 
 
 Measured since the first pass: D.9 is closed (`quant-frontier.md`), D.7 has numbers
@@ -165,8 +165,10 @@ from the leaf's own rows at ingest and never on reconstructions; rows keep
 their leaf through codes-only rebuilds (bit-exact at 10 M); the basis is
 carried or refit from moments. Rulers help only where leaves are tighter
 than the corpus (within-leaf/global variance 0.42 on Cohere, 0.82 on
-CulturaX-nomic: no gain there, no harm either). Not yet the built-in
-default: needs `docs/exact-pca-handoff.md` and a default flip.
+CulturaX-nomic: no gain there, no harm either). Shipped as the built-in default 2026-12-04 (`docs/exact-pca-handoff.md`):
+default builds take the basis from moments of the whole input (bit-identical
+to `--pca-from-moments` on the same input, verified on raw codes at 10 M),
+`--legacy-sketch-pca` keeps the old sketch as an A/B arm.
 
 Measured at 10 M, cold, f = 0.05 / 0.1 / 0.2 [M, 0c]:
 
@@ -324,7 +326,7 @@ What survives:
 | Effect | Same codes, same grid (anchored gen0, reconstructions bit-identical), only the basis differs: recall@10 0.9430 / 0.9810 / 0.9945 → **0.9771 / 0.9941 / 0.9985** at f = 0.05 / 0.1 / 0.2 (+3.4 / +1.3 / +0.4 pp), QPS within spread. f = 0.05 with the exact basis ≈ f = 0.1 with the sketch: half the probed leaves at equal recall. [M] |
 | Basis | `--pca-from-moments`: cov = Σxxᵀ/n − μμᵀ from `MomentAccumulator` of all 10 M originals → Jacobi. The moments-vs-sample difference is nil (63.04 % vs 62.96 % captured on the other's covariance); what matters is exact vs sketched. |
 | Basis change | Routing + plane derived from reconstructions under the moments basis (M0d): −0.04 pp at f = 0.1, +0.14 pp at f = 0.05 vs from originals (M0o). The −0.3…−0.45 pp of gate 0d came from refitting the basis on reconstructions, not from deriving routing from them. [M] |
-| Verdict | **adopt — part of the default (decided 2026-12-04, §C.0); follow-up plan `exact-pca-handoff.md`.** One corpus. Make an exact PCA the default routing basis (moments path, or a corrected sample fit), and re-check the A3/A4 carry semantics: a basis change is a routing change, carried centroids are basis-specific. |
+| Verdict | **adopt — SHIPPED as the default (2026-12-04, §C.0, `exact-pca-handoff.md`).** Default builds fit from moments of the whole input; carry arms unchanged (a basis change is a routing change, carried centroids are basis-specific — any `--carry-routing` arm keeps the previous tree's basis verbatim). One corpus then two: on arxiv1m (flat spectrum, eig0/eig1 1.3×) the exact basis is still never worse — +2.1 / +0.6 / +0.2 pp shortlist recall at f=0.05/0.1/0.2 over the sketch, ceiling unchanged. |
 
 ---
 

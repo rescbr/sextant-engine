@@ -1,10 +1,34 @@
 # Handoff: make the routing PCA basis exact
 
-**Status: plan for a follow-up change (2026-12-04). Nothing here is
-implemented beyond what `quant-adaptation.md` §5 lists. Decided 2026-12-04:
-exact PCA together with `local_scalar` is the engine's default run mode
-(`quantization-base.md` §C.0) — this handoff is the implementation plan for
-the basis half; the family half is a default flip plus the D.6 checks.**
+**Status: DONE (2026-12-04). Both halves implemented: a build with NO new
+flags gets the exact top-32 routing basis (moments of the whole build input
+→ Jacobi) and the `local_scalar` family. `--pca-from-moments` remains as an
+explicit override; `--legacy-sketch-pca` is the A/B arm for the old sketch.
+Route chosen: (a) — moments over the FULL training pass. Measured on
+cohere10m at 8 threads: the moment accumulation rides the existing sample
+pass (+47 s wall over 10 M rows, `add_block` threaded) and Jacobi on the
+768×768 covariance is +21 s, single-threaded, once per build — ~8 % of an
+~880 s build, so no size threshold and no threading were needed. Route (b)
+(the 20k-sample covariance) is deleted: it pays the same Jacobi cost for a
+basis indistinguishable from the moments basis (63.04 % vs 62.96 % captured,
+D.10) and leaves the small-build case no cheaper, since the Jacobi cost is
+dim-driven, not n-driven.
+
+Verification: a default build and a `--moments-out` + `--pca-from-moments`
+build of the same input are byte-identical in raw codes and reconstructions
+(20 k synthetic fixture; and the 10 M default build's raw codes are
+byte-identical to the probe's L0 tree). cohere10m default gates: f=0.05 /
+0.1 / 0.2 recall 0.9774 / 0.9947 / 0.9991 (targets 0.9771 / 0.9941 /
+0.9985), strict decoded top-10 0.9477 ± 0.0021 (= target). arxiv1m: exact
+0.9677 / 0.9924 / 0.9986 vs sketch 0.9467 / 0.9868 / 0.9964 — never worse,
++2.1 pp at f=0.05 even on the flat-spectrum corpus; ceiling unchanged
+(0.9489 vs 0.9477, codes quality is basis-independent). D.6 fixed point
+verified: codes-only rebuild of the arxiv1m default tree with membership +
+rulers + basis carried is byte-identical over all 1.34 M rows. Identity
+carry of an old (gate-0c) tree reproduced bit-for-bit (A5_ls repro,
+`cmp` of raw codes = 0). Tests: `test/test_pca_basis.cpp` +
+`scripts/verify_pca_basis.py`. Timing/QPS/RSS cells deferred to a
+quiet-box re-run (concurrent build on this box).
 
 ## The bug
 
@@ -53,16 +77,12 @@ cohere10m.
 
 ## Work items
 
-1. **Replace the fit.** Two acceptable routes; pick one and delete the other
-   from the plan.
-   - (a) Always accumulate moments during the training-sample pass (it is one
-     streaming pass, `add_block` is threaded) and take basis and mean from
-     them. Pro: uses all N rows, the accumulator is needed anyway for §B.3.
-     Cost: 295k MAC per row; measure the pass at 10 M × 16 threads.
-   - (b) Keep the 20 k sample, but compute its covariance (20 k × 768²/2,
-     threaded) and run Jacobi.
-   Either way Jacobi on 768×768 costs 22 s single-thread today; either accept
-   it (build-level, once) or thread/replace it — measure before deciding.
+1. **Replace the fit.** DONE — route (a). (Route (b) deleted, see status.)
+   The default build accumulates `MomentAccumulator` in the sample pass and
+   takes basis AND mean from the moments; the carry arms and
+   `--pca-from-moments` keep their existing behavior unchanged. Jacobi at
+   768 dims accepted as a once-per-build cost (21 s single-thread measured);
+   threading it is a possible follow-up, not needed for the default.
 2. **Tests.** Against a numpy reference on a synthetic corpus with a known
    spectrum: principal angle of row i to eigenvector i < 0.5° for the top 32;
    eigenvalues match; Rayleigh share within 1 %. Thread-count determinism.
