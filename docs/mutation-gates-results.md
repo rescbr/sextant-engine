@@ -172,6 +172,104 @@ collapse on the in-memory handle), rebuild-from-corpus 0.903.
 - Deferred (timing-sensitive): QPS cost of per-leaf plane regions vs
   the blob at scale; vacuum-page reclaim.
 
+## 2026-12-05 tier-0b — filtered insert (filter columns on the append path)
+
+Removes the `insert_batch` filter-column rejection: inserts now persist
+filter values, matching the build-time per-leaf layout.
+
+- **Layout growth** (`IVFTreeIndex::insert_batch`,
+  src/tree/ivf_tree_mutate.cpp): the batch's filter values ride as
+  `std::vector<ColumnData>` (one per schema column, points.size() rows);
+  per affected leaf the old rows are read (`filter_base_of` — the header
+  offset when set, else geometry), the batch's rows are appended with
+  `append_filter_rows`, and the leaf extent is sized from the POST-insert
+  geometry: filter region at `align4(filter_offset)` (the packed u32
+  arrays are written typed — UBSAN-checked; odd-count local_scalar leaves
+  have a 2-aligned geometry offset, so the header offset is authoritative
+  for readers, see `LeafFilterLayout::from_geometry`), plane region after
+  it at align64. Extents are budgeted from the plane's ACTUAL start (a
+  pre-existing ≤63-byte overhang when the filter end was unaligned is
+  fixed at all three mutation sites: insert / delete / split).
+- **Summaries**: recomputed EAGERLY from the full post-insert column data
+  (`write_filter_summary`) — unlike delete (dirty flag + vacuum), inserted
+  values can EXPAND min/max / blooms, and the recomputation closes the
+  under-proposal window immediately. Ancestor child-entry summaries are
+  OR-widened bottom-up after the split pass (`widen_ancestor_summaries_`)
+  so the pruned DFS proposes leaves holding inserted out-of-range values;
+  the widening runs before a final commit whose `reload_after_commit_`
+  refreshes the resident routing nodes. Split leaves also recompute their
+  summaries eagerly now.
+- **CardinalityTable**: updated in lock step with the build's emission
+  accounting (NULL rows skipped; string/set/numeric add per row) and the
+  blob is re-serialized at commit (`card_dirty_` → new cardinality extent
+  + `superblock_.set_cardinality`). Documented approximation: capped
+  columns stop admitting NEW keys (the `overflowed` flag makes the search
+  fall back to 1/est_distinct rather than reporting absent), and the HLL
+  distinct estimate is not re-frozen — recall correctness never depends on
+  this table (it steers selectivity only); per-leaf summaries gate
+  correctness.
+- **Deletes**: delete_batch already compacted filter columns
+  (`select_filter_rows`) — verified; insert now aligns with it
+  (same layout writer, same alignment discipline). Splits already
+  redistributed filter columns; they now also recompute summaries.
+
+**C ABI**: new `sextant_insert_batch_filtered(index, vectors, n,
+filter_values[], filter_nulls[])` (include/sextant/sextant_c.h) —
+filter-value conventions copied from `sextant_build_push_validity`
+(typed per-column arrays; `sextant_str_values` / `sextant_set_values`;
+per-row null bytes for nullable columns). `sextant_insert_batch` is
+unchanged (source-compatible) but now fails LOUDLY on a filter-column
+tree, directing callers to the filtered variant. The engine-level
+`insert_batch(points)` gained an optional `filter_cols` parameter
+(kept plain-insert rejection for filter trees so unfiltered callers
+cannot silently desync summaries).
+
+**sextant-python**: `SextantIndex.insert(vectors, filter_cols=...,
+filter_nulls=...)` mirrors the build API shapes (`_ColSpec`: numpy
+arrays / list[str] / list of lists-of-str; build additionally accepts
+`(data, nullable)` tuples per column). String/Set columns take NULLs as
+None entries; fixed-width columns via the `filter_nulls` dict. The
+binding validates that filter_cols names ALL schema columns (the C ABI
+has no length to check a short `filter_values[]` against — a short array
+is caller-side UB).
+
+### Gate 2 FILTERED cell (the hard gate): PASS
+
+Script: `sextant-python/scripts/filtered_mutation_gate.py`; log
+`/mnt/sextant/cohere100k/filtered-mutation-gate.log`; work tree
+`/mnt/sextant/cohere100k/filtered-mutation/base_filtered.tree`.
+Setup: cohere100k (100k x 768, local_scalar, leaf_capacity 1000, depth 2,
+145 leaves) built with synthetic filter columns bucket Int32 (0..9),
+lang String (l0..l4), tags Set {t0,t1}; then 20k rows inserted in 5 x 4k
+steps with values OUT OF RANGE of every static per-leaf summary
+(buckets 100..109, langs newlang_*, fresh set elements) + NULL years;
+then 100 base + 100 inserted rows deleted, vacuum, reopen.
+
+| step          | inserted zero-FN recall (swept path, f=0.2 rerank) |
+|---------------|-----------------------------------------------------|
+| +4k           | 1.0000 (fn_rows=0)                                  |
+| +8k           | 1.0000 (fn_rows=0)                                  |
+| +12k          | 1.0000 (fn_rows=0)                                  |
+| +16k          | 1.0000 (fn_rows=0)                                  |
+| +20k          | 1.0000 (fn_rows=0)                                  |
+| delete+vacuum | survivors 1.0000; deleted_rows_returned = 0         |
+| reopen        | 1.0000                                              |
+
+Zero-false-negative verdict: **PASS** — every inserted row that matches
+its own exact out-of-range filter value is found by a normal probe-budget
+filtered search (its distance-0 self must rank in the top-10 of the
+matching candidate set). The engine's "summary-pruned DFS visited zero
+leaves" freshness fallback fired **zero** times across the whole run:
+per-leaf AND ancestor summaries propose the mutated leaves (no
+under-proposal), i.e. the pre-insert ancestor summaries were the one
+staleness that DID under-propose before this change (the unpruned-retry
+fallback masked it at unit scale). Deterministic; reproduced at 4k/2-step
+scale identically. Recall checks only — no QPS/timing cells (per the
+mutation-timing precedent).
+
+CulturaX T2 (the gate-2 drift corpus) has no filter columns, hence the
+cohere100k + synthetic-column cell.
+
 ## Findings
 
 1. **Mutation data path is correct.** Counts, persistence across
