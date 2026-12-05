@@ -286,7 +286,22 @@ void IVFTreeIndex::plane_route_batch_(
         // per range: window index + byte inset of the range inside it
         std::vector<std::array<uint64_t, 2>> geo(group.size() * 2);
         uint64_t pages_total = 0;
-        for (size_t i = 0; i < group.size(); ++i) {
+        // Mutated trees relocate leaf extents: the group arrives in LEAF
+        // order, not page order. Window packing below merges into
+        // wins.back() — only sound for offset-ascending ranges — so sort
+        // a view of the ranges by offset (scores are written per leaf id,
+        // so the group's order doesn't matter otherwise).
+        std::vector<uint32_t> ord(group.size());
+        for (uint32_t i = 0; i < group.size(); ++i) ord[i] = i;
+        std::stable_sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) {
+            const uint64_t oa = group[a].alpha.len ? group[a].alpha.off
+                                                   : group[a].blk.off;
+            const uint64_t ob = group[b].alpha.len ? group[b].alpha.off
+                                                   : group[b].blk.off;
+            return oa < ob;
+        });
+        for (uint32_t ii = 0; ii < group.size(); ++ii) {
+            const size_t i = ord[ii];
             const PRange* rs[2] = {&group[i].blk, &group[i].alpha};
             for (int r = 0; r < 2; ++r) {
                 const PRange& pr = *rs[r];

@@ -654,6 +654,19 @@ public:
     /// counts; reads every leaf header). Mutation diagnostics — for the
     /// O(1) logical count use n_vectors().
     uint64_t live_count() const;
+
+    /// INTERNAL (mutation debug): extract leaf_id's plane row at `slot`
+    /// (b1g nibbles, rank/4 bytes) into `out` by reading the leaf extent
+    /// through file_. False when the leaf has no plane rows / not b1g.
+    bool debug_leaf_plane_row(uint32_t leaf_id, uint32_t slot,
+                              uint8_t* out) const;
+    /// INTERNAL (mutation debug): leaf id holding `row_id` (full scan),
+    /// or -1. Also outputs the slot index.
+    int64_t debug_find_row(RowId row_id, uint32_t* slot_out) const;
+    /// INTERNAL (mutation debug): route a vector to its leaf id.
+    uint32_t debug_route(const float* query) const {
+        return route_to_leaf_id_(query);
+    }
     // --- END INTERNAL ---
 
     // --- INTERNAL (build-time plane tail only; not public API) ---
@@ -771,13 +784,16 @@ private:
                      uint32_t new_pages, PageAllocator& alloc);
     /// Persist mutation state: rewrite the leaf-table blob, flush the
     /// allocator bitmap, commit the superblock (two copies) + fdatasync,
-    /// then reload_after_commit_().
-    void commit_mutable_(PageAllocator& alloc);
+    /// then reload_after_commit_(). `structure_changed` (a split grew
+    /// the leaf table) forces the PCA leaf-centroid re-derivation; pure
+    /// append/delete commits keep the build blob's f32 centroids.
+    void commit_mutable_(PageAllocator& alloc,
+                         bool structure_changed = false);
     /// Rebuild all in-memory routing state after an on-disk commit:
     /// superblock + leaf table (via file_), resident internal nodes,
     /// root parse, PCA leaf centroids (splits add leaves the build blob
     /// doesn't know), leaf-header page cache, leaf extent cache drop.
-    void reload_after_commit_();
+    void reload_after_commit_(bool structure_changed = false);
     void rebuild_pca_leaf_centroids_();
     uint32_t split_leaf_(uint32_t leaf_id, PageAllocator& alloc);
     void add_child_to_parent_(uint32_t leaf_id, uint32_t new_leaf_id,
@@ -789,6 +805,9 @@ private:
                                 uint32_t new_child_pages,
                                 PageAllocator& alloc);
     void require_writable_() const;
+    /// INTERNAL (mutation debug): extract leaf_id's plane row at `slot`
+    /// (b1g nibbles, rank/4 bytes) into `out` by reading the leaf extent
+    /// through file_. False when the leaf has no plane rows / not b1g.
     /// Lazy PlaneWriter adopted from the attached plane (b1g only) for
     /// insert/split plane-row encoding. Throws for non-b1g planes.
     void ensure_plane_writer_();

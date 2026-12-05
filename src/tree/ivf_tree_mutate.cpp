@@ -22,6 +22,12 @@
 
 namespace sextant::tree {
 
+namespace {
+inline const uint8_t* u8(const std::byte* p) {
+    return reinterpret_cast<const uint8_t*>(p);
+}
+}  // namespace
+
 // ===========================================================================
 // Dynamic insert/delete/vacuum (single-writer, multi-reader), restored
 // from the pre-v3 mutation TU (9ae3092) on top of the io access layer.
@@ -261,7 +267,7 @@ void IVFTreeIndex::write_leaf_(uint32_t leaf_id, std::vector<uint8_t>& buf,
 
 // --- Reload search-visible state after an on-disk commit ---
 
-void IVFTreeIndex::reload_after_commit_() {
+void IVFTreeIndex::reload_after_commit_(bool structure_changed) {
     // Cached leaf extents are wholesale stale after any mutation commit —
     // pages may have been rewritten or relocated.
     if (leaf_cache_) leaf_cache_->invalidate_all();
@@ -299,10 +305,13 @@ void IVFTreeIndex::reload_after_commit_() {
     // Re-parse the root node (pointers are into the new resident block).
     load_root_();
 
-    // Rebuild PCA leaf centroids: after a split, new leaves have no entry
-    // in the build-time PCA blob. Re-derive by projecting the inline FP16
-    // leaf centroids through pca_proj_, so routing stays accurate.
-    if (pca_dims_ > 0 && manifest_.depth == 2) {
+    // Rebuild PCA leaf centroids ONLY when the tree structure changed (a
+    // split added leaves the build-time PCA blob doesn't know): re-derived
+    // centroids (projection of the inline FP16 leaf centroids) carry FP16
+    // rounding noise vs the blob's build-time f32 values, which measurably
+    // degrades same-handle routing (0.72 vs 1.00 recall on culturax T2).
+    // For pure append/delete commits the blob array stays valid.
+    if (structure_changed && pca_dims_ > 0 && manifest_.depth == 2) {
         // pca_leaf_base_: per root child, starting global leaf id.
         pca_leaf_base_.assign(root_children_.size(), UINT64_MAX);
         uint32_t global_id = 0;
@@ -369,7 +378,8 @@ void IVFTreeIndex::rebuild_pca_leaf_centroids_() {
     }
 }
 
-void IVFTreeIndex::commit_mutable_(PageAllocator& alloc) {
+void IVFTreeIndex::commit_mutable_(PageAllocator& alloc,
+                                   bool structure_changed) {
     // Rewrite the leaf table blob.
     const PageId old_lt_page = superblock_.leaf_table_page();
     const uint32_t old_lt_pages = superblock_.leaf_table_pages();
@@ -853,6 +863,48 @@ void IVFTreeIndex::update_internal_child_(PageId node_page, uint32_t node_pages,
     file_.write_pages(node_page, node_pages, buf.data());
 }
 
+bool IVFTreeIndex::debug_leaf_plane_row(uint32_t leaf_id, uint32_t slot,
+                                        uint8_t* out) const {
+    if (!plane_ || plane_->meta().encoding != PlaneEncoding::B1G)
+        return false;
+    if (leaf_id >= leaf_table_.size()) return false;
+    const auto& e = leaf_table_[leaf_id];
+    io::Buf buf = read_pages_(e.page, e.pages);
+    const auto* lh = reinterpret_cast<const TreeLeafHeader*>(buf.data());
+    if (lh->plane_offset == 0) return false;
+    const uint32_t bb = plane_->debug_block_bytes();
+    const uint32_t block = slot / 32, lane = slot % 32;
+    const uint8_t* blk = u8(buf.data()) + lh->plane_offset +
+        static_cast<uint64_t>(block) * bb;
+    const uint8_t nbi = static_cast<uint8_t>(lane % 16);
+    const bool hi = lane >= 16;
+    for (uint32_t g = 0; g < plane_->meta().rank / 4; ++g) {
+        const uint8_t b = blk[g * 16 + nbi];
+        out[g] = hi ? static_cast<uint8_t>(b >> 4)
+                    : static_cast<uint8_t>(b & 0x0Fu);
+    }
+    return true;
+}
+
+int64_t IVFTreeIndex::debug_find_row(RowId row_id, uint32_t* slot_out) const {
+    for (uint32_t lid = 0; lid < leaf_table_.size(); ++lid) {
+        if (leaf_table_[lid].page == kInvalidPage) continue;
+        const auto& e = leaf_table_[lid];
+        io::Buf buf = read_pages_(e.page, e.pages);
+        const auto* lh = reinterpret_cast<const TreeLeafHeader*>(buf.data());
+        const uint32_t count = static_cast<uint32_t>(lh->count);
+        const uint8_t* rb = u8(buf.data()) + coder_->geometry(lh).rowids_offset;
+        for (uint32_t s = 0; s < count; ++s)
+            if (load_rowid(rb, s) == row_id) {
+                if (slot_out) *slot_out = s;
+                buf.unpin();
+                return lid;
+            }
+        buf.unpin();
+    }
+    return -1;
+}
+
 // ===========================================================================
 // insert_batch
 // ===========================================================================
@@ -993,7 +1045,7 @@ void IVFTreeIndex::insert_batch(const std::vector<InsertPoint>& points) {
     manifest_.n_vectors += points.size();
 
     // 5. Commit: rewrite leaf table blob, flush bitmap, commit superblock.
-    commit_mutable_(alloc);
+    commit_mutable_(alloc, /*structure_changed=*/false);
 
     // 6. Split oversized leaves (count > 2×leaf_capacity).
     // Scan all leaves for oversized ones and split them; each split adds a
@@ -1019,7 +1071,7 @@ void IVFTreeIndex::insert_batch(const std::vector<InsertPoint>& points) {
                 }
             }
         }
-        if (any_split) commit_mutable_(alloc);
+        if (any_split) commit_mutable_(alloc, /*structure_changed=*/true);
     }
 
     const double dt = std::chrono::duration<double>(
@@ -1114,13 +1166,9 @@ void IVFTreeIndex::delete_batch(const std::vector<RowId>& row_ids) {
                - coder_->extent_bytes(count, summary_size, 0))
             : 0;
 
-        // Plane rows ride the deletion as STALE data (tombstone
-        // semantics: stale rows over-propose candidates — recall-safe).
-        // The region is copied verbatim; the sweep reads only
-        // ceil(new_count/32) blocks of it.
         const uint64_t del_plane_bytes =
             (plane_ && lh->plane_offset != 0)
-                ? align64(plane_region_bytes(plane_->meta(), count))
+                ? align64(plane_region_bytes(plane_->meta(), new_count))
                 : 0;
         const uint32_t new_npg = static_cast<uint32_t>(
             (coder_->extent_bytes(new_count, summary_size, old_filter_bytes) +
@@ -1157,16 +1205,28 @@ void IVFTreeIndex::delete_batch(const std::vector<RowId>& row_ids) {
                                  new_count, manifest_.schema, new_cols);
         }
 
-        // --- Carry the (stale) plane region to the new offset ---
-        if (del_plane_bytes > 0) {
+        // --- Plane rows: RE-ENCODE the survivors at their new slots ---
+        // (verbatim carry would leave deleted rows' encodings at slots the
+        // sweep now scores against compacted members — measured as a hard
+        // stage-1 ranking collapse on culturax T2, recall 0.95 -> 0.44 at
+        // f=0.1). The decoded vectors are reconstructions; the drift is
+        // measured in docs/mutation-gates-results.md.
+        if (plane_ && lh->plane_offset != 0) {
+            ensure_plane_writer_();
             const LeafGeometry gg = coder_->geometry(nlh);
             const uint64_t plane_off = align64(
                 (old_filter_bytes > 0)
                     ? nlh->filter_columns_offset + old_filter_bytes
                     : gg.rowids_offset +
                           static_cast<uint64_t>(new_count) * sizeof(RowId));
-            std::memcpy(nb_buf.data() + plane_off,
-                        buf.data() + lh->plane_offset, del_plane_bytes);
+            uint8_t* region = nb_buf.data() + plane_off;  // zeroed
+            std::vector<float> pr(plane_->meta().rank);
+            std::vector<float> dec(manifest_.dim);
+            for (uint32_t i = 0; i < new_count; ++i) {
+                coder_->decode_one(buf.data(), survivors[i], dec.data());
+                plane_writer_->project(dec.data(), pr.data());
+                plane_writer_->encode_row_raw(region, i, pr.data());
+            }
             nlh->plane_offset = static_cast<uint32_t>(plane_off);
         }
 
@@ -1178,7 +1238,7 @@ void IVFTreeIndex::delete_batch(const std::vector<RowId>& row_ids) {
         write_leaf_(leaf_id, nb_buf, new_npg, alloc);
     }
 
-    commit_mutable_(alloc);
+    commit_mutable_(alloc, /*structure_changed=*/false);
 
     const double dt = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - t0).count();
@@ -1261,7 +1321,7 @@ IVFTreeIndex::VacuumResult IVFTreeIndex::vacuum() {
 
         ++res.summaries_repaired;
     }
-    commit_mutable_(alloc);
+    commit_mutable_(alloc, /*structure_changed=*/false);
 
     res.elapsed_sec = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - t0).count();
