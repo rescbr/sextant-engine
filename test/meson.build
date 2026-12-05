@@ -20,6 +20,7 @@ test_sources = [
     'test_fsck.cpp',
     'test_parquet_source.cpp',
     'test_quantizer_families.cpp',
+    'test_pca_basis.cpp',
     'test_simd_x86.cpp',
     'test_leaf_cache.cpp',
     'test_batch_search.cpp',

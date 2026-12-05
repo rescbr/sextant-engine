@@ -248,3 +248,9 @@ bench_direct_io = executable('bench_direct_io',
     'bench_direct_io.cpp',
     install: false,
 )
+
+pca_sqmm_dump = executable('pca_sqmm_dump',
+    'pca_sqmm_dump.cpp',
+    dependencies: sextant_dep,
+    install: false,
+)
