@@ -1654,10 +1654,19 @@ int cmd_tree_search(int argc, char* argv[]) {
     BatchStats::Snapshot bst = idx->batch_stats().snapshot_and_reset();
     const double cpu_win = cpu1 - cpu0;
     const double util = secs > 0 ? cpu_win / secs : 0.0;
+    // Mean returned shortlist size (post adaptive-W cut): the shortlist
+    // the caller actually sees — what recall@10 containment is measured
+    // over. The engine's rerank_count is the pre-cut decode width W (the
+    // rerank input); with the W=1000 default the old print showed W,
+    // which reads like the query count.
+    uint64_t total_results = 0;
+    for (const auto& r : all_results) total_results += r.size();
     std::cerr << "metrics: queries=" << st.queries
               << " leaves/query=" << (st.queries ? double(st.leaves_probed) / st.queries : 0.0)
               << " bytes/query=" << (st.queries ? double(st.bytes_touched) / st.queries : 0.0)
-              << " shortlist/query=" << (st.queries ? double(st.rerank_count) / st.queries : 0.0);
+              << " shortlist/query=" << (qcount ? double(total_results) / qcount : 0.0)
+              << " rerank-candidates/query="
+              << (st.queries ? double(st.rerank_count) / st.queries : 0.0);
     {
         const uint64_t cache_ops = st.cache_hits + st.cache_misses;
         if (cache_ops > 0) {
