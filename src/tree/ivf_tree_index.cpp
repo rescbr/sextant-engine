@@ -751,6 +751,39 @@ bool IVFTreeIndex::fetch_vector(const uint8_t* leaf_ptr, uint32_t slot,
     return true;
 }
 
+std::vector<uint8_t> IVFTreeIndex::fetch_row_payload(RowId row_id) const {
+    uint32_t slot = 0;
+    const int64_t leaf_id = debug_find_row(row_id, &slot);
+    if (leaf_id < 0) return {};
+    const auto& e = leaf_table_[static_cast<size_t>(leaf_id)];
+    io::Buf buf = read_pages_(e.page, e.pages);
+    const auto* lh = reinterpret_cast<const TreeLeafHeader*>(buf.data());
+    if (lh->payload_extent_page == kInvalidPage
+        || lh->payload_extent_pages == 0
+        || slot >= static_cast<uint32_t>(lh->count))
+        return {};
+    // Payload extent layout (build_streaming_pca Phase E):
+    // [count u32 offsets][count u32 lengths][data]
+    io::Buf pbuf = read_pages_(lh->payload_extent_page,
+                               lh->payload_extent_pages);
+    const uint32_t count = static_cast<uint32_t>(lh->count);
+    const uint32_t* offsets =
+        reinterpret_cast<const uint32_t*>(pbuf.data());
+    const uint32_t* lengths = offsets + count;
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(lengths + count);
+    const uint8_t* blob = data + offsets[slot];
+    return std::vector<uint8_t>(blob, blob + lengths[slot]);
+}
+
+bool IVFTreeIndex::fetch_row_vector(RowId row_id, float* out) const {
+    uint32_t slot = 0;
+    const int64_t leaf_id = debug_find_row(row_id, &slot);
+    if (leaf_id < 0) return false;
+    const auto& e = leaf_table_[static_cast<size_t>(leaf_id)];
+    io::Buf buf = read_pages_(e.page, e.pages);
+    return fetch_vector(u8(buf.data()), slot, out);
+}
+
 // ===========================================================================
 // Gate-0d routing carry: routing-structure views (resident nodes only)
 // ===========================================================================

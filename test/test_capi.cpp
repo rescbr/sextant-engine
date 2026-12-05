@@ -2039,3 +2039,112 @@ TEST_F(CApiTest, MultiChunkSpillVectorPasses) {
     std::error_code ec;
     std::filesystem::remove(path, ec);
 }
+
+// ---------------------------------------------------------------------------
+// By-row fetch + per-leaf rerank regression
+//
+// Two pre-existing bugs this pins:
+//  * the per-leaf rerank loop reranked multi-leaf heaps with a stale
+//    ScanSetup (per-leaf families keep ruler tables in the setup bound at
+//    scan time; on the non-harvest path — sextant_search2 with locations,
+//    and the batch finalize — no per-entry rebind happened, so rerank
+//    DISTANCES were computed against the wrong leaf's rulers and recall
+//    collapsed below the raw-scan level);
+//  * fetch_payload/fetch_vector were leaf/slot-addressed with pointers that
+//    stopped outliving a search (O_DIRECT refactor) — the ABI now exposes
+//    sextant_fetch_payload_row / sextant_fetch_vector_row.
+// ---------------------------------------------------------------------------
+TEST(CApiFetch, ByRowAndRerankRecall) {
+    Corpus corpus(7);
+    const std::string path = build_test_index(corpus, "capi_fetch_row.tree");
+    char err[512] = {0};
+    void* index = sextant_open_index(path.c_str(), 0, 0, err, sizeof(err));
+    ASSERT_NE(index, nullptr) << err;
+
+    // 1. Payload/vectors fetchable by row_id, no search first.
+    for (uint32_t i = 0; i < kN; i += 97) {
+        std::vector<char> buf(256);
+        int64_t got = sextant_fetch_payload_row(index, i, buf.data(),
+                                                buf.size(), err, sizeof(err));
+        ASSERT_GE(got, 0) << err;
+        std::string expect = payload_of(i);
+        ASSERT_EQ(static_cast<uint32_t>(got), expect.size());
+        ASSERT_EQ(std::string(buf.data(), size_t(got)), expect);
+    }
+    for (uint32_t i = 0; i < kN; i += 251) {
+        std::vector<float> v(kDim);
+        ASSERT_EQ(sextant_fetch_vector_row(index, i, v.data(), err,
+                                           sizeof(err)), 0) << err;
+        float acc = 0.f;
+        for (uint32_t d = 0; d < kDim; ++d)
+            acc += (v[d] - corpus.data[size_t(i) * kDim + d]) *
+                   (v[d] - corpus.data[size_t(i) * kDim + d]);
+        // 16B/vec scalar codes on a ±10-range corpus: per-coordinate
+        // error ~1 unit is expected; squared distance stays well under 25.
+        ASSERT_LT(acc, 25.0f) << "row " << i << " decoded too far off";
+    }
+    ASSERT_EQ(sextant_fetch_payload_row(index, kN, nullptr, 0, err,
+                                        sizeof(err)), 0);
+    ASSERT_LT(sextant_fetch_vector_row(index, kN, nullptr, err,
+                                        sizeof(err)), 0);
+
+    // 2. Rerank must not degrade raw-scan recall, THROUGH THE LOCATION-
+    // REQUESTING PATH (sextant_search2 with both out arrays: forces the
+    // non-harvest finalize where the stale-setup bug lived). Clustered
+    // corpus: raw recall is high; rerank must stay within 2 points.
+    std::mt19937 rng(11);
+    auto recall10 = [&](bool rerank) -> double {
+        sextant_search_opts opts = sextant_default_search_opts();
+        opts.k = 10;
+        opts.exhaustive = 1;
+        opts.rerank = rerank ? 1 : 0;
+        opts.adaptive_w_gap = 0.0f;
+        double rec = 0;
+        const uint32_t nq = 30;
+        for (uint32_t q = 0; q < nq; ++q) {
+            const uint32_t qid = rng() % kN;
+            std::vector<std::pair<float, uint32_t>> gt;
+            for (uint32_t r = 0; r < kN; ++r) {
+                float acc = 0.f;
+                for (uint32_t d = 0; d < kDim; ++d) {
+                    const float diff =
+                        corpus.data[size_t(qid) * kDim + d] -
+                        corpus.data[size_t(r) * kDim + d];
+                    acc += diff * diff;
+                }
+                gt.push_back({acc, r});
+            }
+            std::nth_element(gt.begin(), gt.begin() + 10, gt.end());
+            std::set<uint32_t> truth;
+            for (uint32_t j = 0; j < 10; ++j) truth.insert(gt[j].second);
+            std::vector<uint64_t> rids(10);
+            std::vector<float> dists(10);
+            std::vector<void*> leafs(10);
+            std::vector<uint32_t> slots(10);
+            int32_t n = sextant_search2(index,
+                corpus.data.data() + size_t(qid) * kDim, &opts, nullptr, 0,
+                rids.data(), dists.data(),
+                reinterpret_cast<void**>(leafs.data()), slots.data(), 10,
+                err, sizeof(err));
+            EXPECT_GE(n, 0) << err;
+            if (n < 0) return 0.0;
+            uint32_t hits = 0;
+            for (int32_t j = 0; j < n; ++j)
+                hits += truth.count(static_cast<uint32_t>(rids[j]));
+            rec += double(hits) / 10.0;
+        }
+        return rec / nq;
+    };
+    const double raw = recall10(false);
+    const double rr = recall10(true);
+    std::cerr << "[fetch] raw=" << raw << " rr=" << rr << "\n";
+    // The 4-bit codes on this +-10-range corpus have a low decoded
+    // ceiling (~0.5 here) — the gate is rerank-not-degraded, not quality.
+    EXPECT_GE(raw, 0.40) << "raw-scan sanity on the clustered corpus";
+    EXPECT_GE(rr + 1e-9, raw - 0.02)
+        << "rerank degraded results (stale per-leaf ScanSetup?)";
+
+    sextant_close_index(index);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}

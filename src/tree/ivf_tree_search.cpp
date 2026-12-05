@@ -1585,6 +1585,7 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
         // the original f32 corpus takes PRECEDENCE over the coder's own
         // rerank. Per-query serial (W is small; the CLI parallelizes
         // across queries).
+        const uint8_t* cur_leaf = nullptr;
         for (const auto& entry : heap) {
             float exact_dist;
             if (config.exact_rerank_base) {
@@ -1598,6 +1599,15 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
                         ? -simd::dot_f32(query, v, manifest_.dim)
                         : simd::l2sq_f32(query, v, manifest_.dim);
             } else {
+                // Per-leaf coder families (local_scalar / local_pq) keep
+                // per-leaf state in the setup: bind each survivor's leaf
+                // before reranking it (the scan loop bound only the leaves
+                // IT touched, and the parallel path binds worker-PRIVATE
+                // setups — the caller's setup is stale for every leaf).
+                if (per_leaf && entry.leaf_ptr != cur_leaf) {
+                    cur_leaf = entry.leaf_ptr;
+                    coder_->bind_leaf(*scan_setup, cur_leaf);
+                }
                 exact_dist = coder_->rerank(query, *scan_setup,
                                             entry.leaf_ptr, entry.local_idx,
                                             nullptr);
@@ -1979,6 +1989,7 @@ void IVFTreeIndex::finalize_query_(const float* query, uint32_t k,
         // the original f32 corpus takes PRECEDENCE over the coder's own
         // rerank. Per-query serial (W is small; batch parallelizes across
         // queries).
+        const uint8_t* cur_leaf = nullptr;
         for (const auto& entry : heap) {
             float exact_dist;
             if (config.exact_rerank_base) {
@@ -1992,6 +2003,13 @@ void IVFTreeIndex::finalize_query_(const float* query, uint32_t k,
                         ? -simd::dot_f32(query, v, manifest_.dim)
                         : simd::l2sq_f32(query, v, manifest_.dim);
             } else {
+                // Per-leaf coder families: bind each survivor's leaf before
+                // reranking it (see the search()-side note; this setup may
+                // be bound to whatever leaf the worker scanned last).
+                if (coder_->per_leaf_setup() && entry.leaf_ptr != cur_leaf) {
+                    cur_leaf = entry.leaf_ptr;
+                    coder_->bind_leaf(scan_setup, cur_leaf);
+                }
                 exact_dist = coder_->rerank(query, scan_setup,
                                             entry.leaf_ptr, entry.local_idx,
                                             nullptr);

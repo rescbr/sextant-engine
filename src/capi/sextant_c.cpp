@@ -667,6 +667,56 @@ int sextant_fetch_vector(const void* index, const void* leaf_ptr,
     }
 }
 
+int sextant_fetch_vector_row(const void* index, uint64_t row_id, float* out,
+                             char* err, size_t err_len) {
+    auto* idx = reinterpret_cast<const IVFTreeIndex*>(index);
+    if (!idx || !out) {
+        set_err(err, err_len, "sextant_fetch_vector_row: null argument");
+        return -1;
+    }
+    try {
+        if (!idx->fetch_row_vector(static_cast<sextant::RowId>(row_id), out)) {
+            set_err(err, err_len,
+                    "sextant_fetch_vector_row: no such row (deleted or "
+                    "out of range)");
+            return -2;
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        set_err(err, err_len, e.what());
+        return -3;
+    } catch (...) {
+        set_err(err, err_len, "sextant_fetch_vector_row: unknown exception");
+        return -4;
+    }
+}
+
+int64_t sextant_fetch_payload_row(const void* index, uint64_t row_id,
+                                  void* out_buf, uint32_t buf_capacity,
+                                  char* err, size_t err_len) {
+    auto* idx = reinterpret_cast<const IVFTreeIndex*>(index);
+    if (!idx) {
+        set_err(err, err_len, "sextant_fetch_payload_row: null index");
+        return -1;
+    }
+    try {
+        auto blob = idx->fetch_row_payload(
+            static_cast<sextant::RowId>(row_id));
+        const int64_t size = static_cast<int64_t>(blob.size());
+        if (out_buf && buf_capacity > 0)
+            std::memcpy(out_buf, blob.data(),
+                        std::min<size_t>(blob.size(), buf_capacity));
+        return size;
+    } catch (const std::exception& e) {
+        set_err(err, err_len, e.what());
+        return -2;
+    } catch (...) {
+        set_err(err, err_len,
+                "sextant_fetch_payload_row: unknown exception");
+        return -3;
+    }
+}
+
 uint32_t sextant_scan_pool_set_threads(uint32_t n) {
     try {
         return sextant::tree::scan_pool_set_threads(n);

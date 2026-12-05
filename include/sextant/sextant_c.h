@@ -341,6 +341,22 @@ uint32_t sextant_fetch_payload(const void* index, const void* leaf_ptr,
 int sextant_fetch_vector(const void* index, const void* leaf_ptr,
                          uint32_t slot, float* out);
 
+/// Fetch the payload blob for an exact row_id. Two-call pattern: pass
+/// out_buf=NULL/0 to get the full size, then call again with a buffer of
+/// at least that size (min(size, buf_capacity) bytes are copied).
+/// Returns the FULL blob size, or negative on failure (err set). Works
+/// any time the index is open; rows are located by a leaf-table scan.
+/// Payload-less indexes return 0.
+int64_t sextant_fetch_payload_row(const void* index, uint64_t row_id,
+                                  void* out_buf, uint32_t buf_capacity,
+                                  char* err, size_t err_len);
+
+/// Decode the stored (lossy, ~1e-2 relative) vector for an exact row_id
+/// into `out` (dim floats, caller-allocated). Returns 0 on success,
+/// negative on failure (err set).
+int sextant_fetch_vector_row(const void* index, uint64_t row_id, float* out,
+                             char* err, size_t err_len);
+
 /// Logical row count: number of input rows indexed, each counted once
 /// (closure-replicated leaf slots are NOT counted). O(1) — read from the
 /// manifest; reflects the state at the last committed build/mutation.

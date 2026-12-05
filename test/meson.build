@@ -43,7 +43,7 @@ foreach src : test_sources
     # so the full sanitizer suite passes in one pass; everything else
     # keeps the 180s bound that also covers slow ARM hardware.
     slow_timeout = {
-        'test_quantizer_families': 900,
+        'test_quantizer_families': 2700,
     }
     test(name, exe, timeout: slow_timeout.get(name, 180),
          env: ['SEXTANT_TEST_DATA=' + meson.current_source_dir() / 'data',

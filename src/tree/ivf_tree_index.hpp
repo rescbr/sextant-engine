@@ -537,6 +537,21 @@ public:
     bool fetch_vector(const uint8_t* leaf_ptr, uint32_t slot,
                       float* out) const;
 
+    // --- By-row fetch (the C-ABI product surface) ---
+
+    /// Fetch the exact payload blob for `row_id`: locates the row by
+    /// scanning the leaf table (direct reads, no search pin needed —
+    /// safe any time the index is open), then reads the leaf's payload
+    /// extent ([count offsets][count lengths][data] layout, see
+    /// build_streaming_pca Phase E). Empty when the row is absent or the
+    /// index has no payloads.
+    std::vector<uint8_t> fetch_row_payload(RowId row_id) const;
+
+    /// Decode the stored (lossy) vector for `row_id` — same decode path
+    /// as fetch_vector(), addressed by row via find_row(). Writes dim()
+    /// floats. False when the row is absent.
+    bool fetch_row_vector(RowId row_id, float* out) const;
+
     // --- Accessors ---
 
     uint32_t dim() const { return manifest_.dim; }
