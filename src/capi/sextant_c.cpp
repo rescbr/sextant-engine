@@ -354,6 +354,92 @@ void sextant_close_index(void* index) {
     delete reinterpret_cast<sextant::tree::IVFTreeIndex*>(index);
 }
 
+// --- Index mutation (single-writer) -----------------------------------------
+
+void* sextant_open_index_rw(const char* path, char* err, size_t err_len) {
+    if (!path) {
+        set_err(err, err_len, "sextant_open_index_rw: null path");
+        return nullptr;
+    }
+    try {
+        return IVFTreeIndex::open(path,
+                                  /*leaf_cache_bytes=*/0,
+                                  /*cache_window_pct=*/1,
+                                  /*plane_cache_bytes=*/0,
+                                  /*writable=*/true)
+            .release();
+    } catch (const std::exception& e) {
+        set_err(err, err_len, e.what());
+        return nullptr;
+    } catch (...) {
+        set_err(err, err_len, "sextant_open_index_rw: unknown exception");
+        return nullptr;
+    }
+}
+
+int sextant_insert_batch(void* index, const float* vectors, uint32_t n,
+                         char* err, size_t err_len) {
+    auto* idx = reinterpret_cast<sextant::tree::IVFTreeIndex*>(index);
+    if (!idx || !vectors || n == 0) {
+        set_err(err, err_len, "sextant_insert_batch: null index/vectors or n=0");
+        return -1;
+    }
+    try {
+        const uint64_t base = idx->n_vectors();
+        std::vector<sextant::tree::IVFTreeIndex::InsertPoint> points;
+        points.reserve(n);
+        for (uint32_t i = 0; i < n; ++i)
+            points.push_back({vectors + static_cast<size_t>(i) * idx->dim(),
+                              static_cast<sextant::RowId>(base + i)});
+        idx->insert_batch(points);
+        return 0;
+    } catch (const std::exception& e) {
+        set_err(err, err_len, e.what());
+        return -2;
+    } catch (...) {
+        set_err(err, err_len, "sextant_insert_batch: unknown exception");
+        return -3;
+    }
+}
+
+int sextant_delete_batch(void* index, const uint64_t* row_ids, uint32_t n,
+                         char* err, size_t err_len) {
+    auto* idx = reinterpret_cast<sextant::tree::IVFTreeIndex*>(index);
+    if (!idx || !row_ids || n == 0) {
+        set_err(err, err_len, "sextant_delete_batch: null index/row_ids or n=0");
+        return -1;
+    }
+    try {
+        idx->delete_batch(
+            std::vector<sextant::RowId>(row_ids, row_ids + n));
+        return 0;
+    } catch (const std::exception& e) {
+        set_err(err, err_len, e.what());
+        return -2;
+    } catch (...) {
+        set_err(err, err_len, "sextant_delete_batch: unknown exception");
+        return -3;
+    }
+}
+
+int sextant_vacuum(void* index, char* err, size_t err_len) {
+    auto* idx = reinterpret_cast<sextant::tree::IVFTreeIndex*>(index);
+    if (!idx) {
+        set_err(err, err_len, "sextant_vacuum: null index");
+        return -1;
+    }
+    try {
+        idx->vacuum();
+        return 0;
+    } catch (const std::exception& e) {
+        set_err(err, err_len, e.what());
+        return -2;
+    } catch (...) {
+        set_err(err, err_len, "sextant_vacuum: unknown exception");
+        return -3;
+    }
+}
+
 uint32_t sextant_index_dim(const void* index) {
     auto* idx = reinterpret_cast<const sextant::tree::IVFTreeIndex*>(index);
     return idx ? idx->dim() : 0;

@@ -601,10 +601,60 @@ public:
     // The methods below (through the END marker) mutate an already-built
     // index. They are NOT part of the v1 public C++ surface
     // (build_streaming_pca / open / search / search_batch / fetch_payload /
-    // fetch_vector / stats / fsck). Kept for the CLI's tree-insert /
-    // tree-delete / tree-vacuum / tree-defrag / plane-attach commands,
-    // internal tests and as the seed for v3 raw-insert bootstrap.
+    // fetch_vector / stats / fsck). Consumed by the C ABI mutation
+    // entry points (src/capi/sextant_c.cpp) and internal tests.
     // Canonical include for mutation consumers: "tree/ivf_tree_mutate.hpp".
+    //
+    // Contract: writable open ONLY (open(..., /*writable=*/true) — a
+    // read-only handle has no PageFile and every mutator throws).
+    // Single-writer, multi-reader: no concurrent insert/delete/vacuum on
+    // the same handle. Search on the SAME handle between mutations is
+    // invalid until the mutation returns (reload_after_commit_ rebuilds
+    // the resident routing state at each commit). Plane-bearing indexes
+    // refuse mutation (v1 planes are immutable; v2 per-leaf plane rows
+    // are not yet maintained by the append path).
+
+    /// A single point to insert: vector + row_id. Row ids are assigned
+    /// sequentially from the manifest's live count by insert_batch;
+    /// filter values and payloads are not yet supported on the append
+    /// path (indexes with filter columns / payloads refuse insert).
+    struct InsertPoint {
+        const float* vector;
+        RowId row_id;
+    };
+
+    /// Insert a batch of points. Routes each to its nearest leaf, groups by
+    /// leaf, grows each affected leaf once, appends codes/row_ids via the
+    /// family's append_encode (frozen per-leaf quantizer state — never
+    /// refit), updates summaries (eager, OR-monotone), and commits. Leaves
+    /// that exceed 2×leaf_capacity after insertion are split (family
+    /// plan_split / encode_group).
+    void insert_batch(const std::vector<InsertPoint>& points);
+
+    /// Delete a batch of row_ids: find (leaf, slot) by scanning row_id
+    /// arrays, compact survivors via coder->compact, mark summary_dirty,
+    /// decrement the manifest count, commit once at the end. Not-found
+    /// row ids are skipped (warned). Requires a family that implements
+    /// compact (global PQ + scalar/local scalar flat families).
+    void delete_batch(const std::vector<RowId>& row_ids);
+
+    /// Vacuum result statistics.
+    struct VacuumResult {
+        uint64_t leaves_scanned = 0;
+        uint64_t summaries_repaired = 0;
+        double   elapsed_sec = 0;
+    };
+
+    /// Repair stale filter summaries on dirty leaves (after
+    /// delete_batch). Vacuum does NOT refit any quantizer: codes are
+    /// carried through compaction unchanged (gate 0b bit-exactness).
+    VacuumResult vacuum();
+
+    /// Number of live vectors across all leaves (sum of leaf header
+    /// counts; reads every leaf header). Mutation diagnostics — for the
+    /// O(1) logical count use n_vectors().
+    uint64_t live_count() const;
+    // --- END INTERNAL ---
 
     // --- INTERNAL (build-time plane tail only; not public API) ---
     /// In-build plane tail (v1 blob layout): serializes the (already
@@ -711,6 +761,39 @@ private:
 
     /// Parse the root node from the resident block.
     void load_root_();
+
+    // --- INTERNAL mutation helpers (ivf_tree_mutate.cpp) ---
+    uint32_t route_to_leaf_id_(const float* query) const;
+    uint32_t route_to_leaf_id_depth2_pca_(const float* query,
+                                          const float* query_pca) const;
+    std::vector<uint8_t> read_leaf_(uint32_t leaf_id) const;
+    void write_leaf_(uint32_t leaf_id, std::vector<uint8_t>& buf,
+                     uint32_t new_pages, PageAllocator& alloc);
+    /// Persist mutation state: rewrite the leaf-table blob, flush the
+    /// allocator bitmap, commit the superblock (two copies) + fdatasync,
+    /// then reload_after_commit_().
+    void commit_mutable_(PageAllocator& alloc);
+    /// Rebuild all in-memory routing state after an on-disk commit:
+    /// superblock + leaf table (via file_), resident internal nodes,
+    /// root parse, PCA leaf centroids (splits add leaves the build blob
+    /// doesn't know), leaf-header page cache, leaf extent cache drop.
+    void reload_after_commit_();
+    void rebuild_pca_leaf_centroids_();
+    uint32_t split_leaf_(uint32_t leaf_id, PageAllocator& alloc);
+    void add_child_to_parent_(uint32_t leaf_id, uint32_t new_leaf_id,
+                              const std::vector<float16_t>& cent0_fp16,
+                              const std::vector<float16_t>& cent1_fp16,
+                              uint32_t new_leaf_pages, PageAllocator& alloc);
+    void update_internal_child_(PageId node_page, uint32_t node_pages,
+                                uint32_t slot, PageId new_child_page,
+                                uint32_t new_child_pages,
+                                PageAllocator& alloc);
+    void require_writable_() const;
+    /// Lazy PlaneWriter adopted from the attached plane (b1g only) for
+    /// insert/split plane-row encoding. Throws for non-b1g planes.
+    void ensure_plane_writer_();
+    std::unique_ptr<PlaneWriter> plane_writer_;
+    // --- END INTERNAL mutation helpers ---
 
     /// Base pointer of the internal-node extent starting at `page`
     /// (resident). Throws CorruptIndex for a page that is not a node.

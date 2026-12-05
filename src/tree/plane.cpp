@@ -292,6 +292,27 @@ void PlaneWriter::encode_staged(uint32_t cluster, uint32_t slot,
     encode_into_(stage_[cluster], slot, pr);
 }
 
+void PlaneWriter::encode_row_raw(uint8_t* blocks, uint32_t slot,
+                                 const float* pr) {
+    if (meta_.encoding != PlaneEncoding::B1G)
+        throw std::runtime_error(
+            "plane: encode_row_raw supports the b1g encoding only");
+    const uint32_t block = slot / kVecsPerBlock;
+    const uint32_t lane = slot % kVecsPerBlock;
+    uint8_t* blk = blocks + static_cast<size_t>(block) * block_bytes_;
+    const uint8_t nbi = static_cast<uint8_t>(lane % 16);
+    const bool hi = lane >= 16;
+    for (uint32_t g = 0; g < meta_.rank / 4; ++g) {
+        uint8_t nib = 0;
+        for (uint32_t t = 0; t < 4; ++t)
+            if (pr[4 * g + t] >= 0) nib |= static_cast<uint8_t>(1u << t);
+        if (hi) blk[g * 16 + nbi] = static_cast<uint8_t>(
+            (blk[g * 16 + nbi] & 0x0Fu) | (nib << 4));
+        else    blk[g * 16 + nbi] = static_cast<uint8_t>(
+            (blk[g * 16 + nbi] & 0xF0u) | nib);
+    }
+}
+
 void PlaneWriter::adopt(const PlaneIndex& prev) {
     const PlaneMeta& m = prev.meta_;
     if (m.encoding != PlaneEncoding::B1G)

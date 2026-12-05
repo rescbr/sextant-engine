@@ -79,6 +79,8 @@ public:
     void extract_codes(const uint8_t* leaf, uint32_t count,
                        uint8_t* codes) const override;
     void encode_group(const GroupEncodeInput& in, uint8_t* leaf_out) override;
+    void compact(const uint8_t* leaf_in, const uint32_t* keep_idx,
+                 uint32_t keep_count, uint8_t* leaf_out) override;
     void append_encode(const AppendInput& in) override;
 
     // --- family-owned static kernels (the single copies) ---
