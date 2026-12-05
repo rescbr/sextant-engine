@@ -213,12 +213,36 @@ collapse on the in-memory handle), rebuild-from-corpus 0.903.
    are byte-identical after mutation (verified by direct page compare),
    and fsck passes on mutated trees.
 
-## Deferred (timing-sensitive, per task constraints)
+## Deferred cells — measured 2026-12-05 (quiet box)
 
-- QPS / cold-vs-warm sweep cost of mutated layouts (gate 2's "mutated
-  cold within X% of static" cell).
-- Vacuum throughput at scale.
-- The drift curve under rerank from tier-3 vectors.
+Cell: mutated cold within X% of static (T2 1.25M +50k inserts, v2 plane layout,
+C ABI, 1 thread single-query loop, cold caches, en_q 1000 q, f=0.1 ppp=0.25 rerank).
+Static 17.3 QPS (57.7 s) vs after-50k 18.9 QPS (53.0 s): mutated cold is +9% —
+the v2 per-leaf plane layout has no measurable search cost (gate passes).
+
+Cell: insert throughput, 5 x 10k it rows: 9.6k / 20.0k / 17.2k / 15.7k / 19.6k
+rows/s (step 1 includes the one-time v1->v2 migration, 60 planes). Flat =>
+O(rows). Delete 10k random base rows: 0.56 s (17.8k rows/s) — delete_batch
+compacts rows eagerly. Vacuum: 0.10 s — correct by design, not an anomaly:
+row compaction already happened in delete_batch; vacuum() only repairs stale
+filter summaries on summary_dirty leaves (ivf_tree_mutate.cpp vacuum()), and
+T2 has no filter columns, so it just clears flags. Note this deviates from
+plane_v2_mutation_design.md §3 ("delete tombstones, vacuum compacts") — the
+shipped semantics are eager compaction + cheap vacuum; deleted rows never
+return either way (gate 2).
+Script: sextant-python scripts/mutation_timing.py (repo bc1bf28); raw log
+/mnt/sextant/culturax1m/mutation-timing/timing.out.
+
+Cell: cold 10M QPS local_scalar vs scalar_shape (cohere10m, 16 threads,
+direct I/O, cold per BENCHMARK_RULES, 2 measured runs + discarded warmup;
+replaces the gate-0c rerank-bug numbers 29.25 vs 28.27 user s):
+  f=0.05: default (local_scalar + exact PCA, def_c10m) 405–448 QPS /
+    recall 0.9774 / 21.9–22.3 user s; g0_ls 405 QPS / 0.9435 / 21.2–21.3 s;
+    gen0 (scalar_shape sketch) 362–396 QPS / 0.943 / 21.0–21.4 s.
+  f=0.1 : default 379–411 QPS / 0.9947 / 29.0–29.8 s; g0_ls 386–387 QPS /
+    0.9817 / 29.0–29.4 s; gen0 344–375 QPS / 0.981 / 28.2–28.9 s.
+CPU parity holds: the exact basis costs ~+3% user s and buys +3.4 pp
+(f=0.05) / +1.4 pp (f=0.1) recall. Raw: /mnt/sextant/cohere10m/timing/results/bench.tsv.
 
 ## Reproduce
 
