@@ -372,6 +372,40 @@ TEST(TreeManifest, RoundTrip) {
     EXPECT_EQ(m2.uuid, m.uuid);
 }
 
+TEST(TreeManifest, LineageRoundTrip) {
+    TreeManifest m;
+    m.uuid = generate_tree_uuid();
+    m.dim = 8;
+    m.m4 = 2;
+    m.lineage.built_from = "reconstructions:/tmp/prev.tree";
+    m.lineage.parent_tree = std::string(32, 'a');
+    m.lineage.carried = "quantizers,centroids,pca";
+    m.lineage.basis_origin = "carried";
+    m.lineage.generation = 3;
+    m.lineage.coder = "local_scalar/v1";
+
+    TreeManifest m2 = manifest_from_toml(manifest_to_toml(m));
+    EXPECT_EQ(m2.lineage.built_from, m.lineage.built_from);
+    EXPECT_EQ(m2.lineage.parent_tree, m.lineage.parent_tree);
+    EXPECT_EQ(m2.lineage.carried, m.lineage.carried);
+    EXPECT_EQ(m2.lineage.basis_origin, m.lineage.basis_origin);
+    EXPECT_EQ(m2.lineage.generation, 3u);
+    EXPECT_EQ(m2.lineage.coder, m.lineage.coder);
+}
+
+TEST(TreeManifest, LineageOptional) {
+    // A manifest without [lineage] parses fine: provenance unknown.
+    TreeManifest m;
+    m.uuid = generate_tree_uuid();
+    m.dim = 8;
+    m.m4 = 2;
+    std::string toml = manifest_to_toml(m);
+    EXPECT_EQ(toml.find("[lineage]"), std::string::npos);
+    TreeManifest m2 = manifest_from_toml(toml);
+    EXPECT_TRUE(m2.lineage.empty());
+    EXPECT_EQ(m2.lineage.generation, 0u);
+}
+
 TEST(TreeManifest, MissingUuidThrows) {
     std::string bad_toml = R"(
 [meta]

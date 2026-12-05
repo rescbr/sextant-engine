@@ -301,6 +301,15 @@ FsckResult fsck(const std::string& path, bool repair) {
     }
     if (!manifest.uuid.empty()) {
         spdlog::info("fsck: tree uuid={}", manifest.uuid);
+        const auto& lin = manifest.lineage;
+        spdlog::info("fsck: lineage built_from={} parent={} carried={} "
+                     "basis={} generation={} coder={}",
+                     lin.built_from.empty() ? "(unknown)" : lin.built_from,
+                     lin.parent_tree.empty() ? "-" : lin.parent_tree,
+                     lin.carried.empty() ? "-" : lin.carried,
+                     lin.basis_origin.empty() ? "(unknown)" : lin.basis_origin,
+                     lin.generation,
+                     lin.coder.empty() ? "(unknown)" : lin.coder);
     }
 
     // -----------------------------------------------------------------------

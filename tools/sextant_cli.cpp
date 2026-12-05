@@ -199,6 +199,7 @@ void print_io_stats(const char* tag, const sextant::io::IoStatsSnapshot& io,
 // ---------------------------------------------------------------------------
 // build-tree-pca: PCA-preconditioned streaming build
 // ---------------------------------------------------------------------------
+static void print_lineage(const std::string& path);
 int cmd_build_tree_pca(int argc, char* argv[]) {
     using namespace sextant;
 
@@ -702,6 +703,13 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
     const std::string payload_col = p.get<std::string>("payload-col");
     cfg.bitmap_pages = p.get<uint32_t>("bitmap-pages");
     cfg.legacy_sketch_pca = p.exist("legacy-sketch-pca");
+    // Lineage provenance (manifest [lineage]): what this build's fitted
+    // state derives from, and the reconstruction generation (a build from
+    // --input-tree reconstructions is parent generation + 1).
+    cfg.lineage_built_from =
+        src_tree ? "reconstructions:" + input_tree_path : input_path;
+    cfg.lineage_generation = src_tree
+        ? src_tree->manifest().lineage.generation + 1u : 0u;
     if (!payload_col.empty()) {
         if (!fdat_path.empty()) {
             std::cerr << "build-tree: --payload-col and --filter-data are "
@@ -816,7 +824,30 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
               << "%, src_wait " << result.source_wait_sec << "s, read "
               << result.bytes_read << "B, peak rss " << result.peak_rss_bytes
               << "B)\n";
+    print_lineage(result.index_path);
 
+    return 0;
+}
+
+// Print a tree's [lineage] provenance (used after build and by tree-lineage).
+static void print_lineage(const std::string& path) {
+    auto idx = sextant::tree::IVFTreeIndex::open(path, 0, 1, 0, false, nullptr);
+    const auto& lin = idx->manifest().lineage;
+    std::cout << "tree-lineage: uuid=" << idx->tree_uuid()
+              << " built_from=" << (lin.built_from.empty() ? "(unknown)" : lin.built_from)
+              << " parent=" << (lin.parent_tree.empty() ? "-" : lin.parent_tree)
+              << " carried=" << (lin.carried.empty() ? "-" : lin.carried)
+              << " basis=" << (lin.basis_origin.empty() ? "(unknown)" : lin.basis_origin)
+              << " generation=" << lin.generation
+              << " coder=" << (lin.coder.empty() ? "(unknown)" : lin.coder) << "\n";
+}
+
+// tree-lineage: print a tree's recorded provenance (manifest [lineage]).
+int cmd_tree_lineage(int argc, char* argv[]) {
+    cmdline::parser p;
+    p.add<std::string>("file", 0, "Tree index file", true);
+    p.parse_check(argc, argv);
+    print_lineage(p.get<std::string>("file"));
     return 0;
 }
 
@@ -1124,7 +1155,7 @@ int cmd_tree_search(int argc, char* argv[]) {
     sextant::tree::set_scan_i8_override(p.exist("scan-i8")
         ? p.get<int>("scan-i8") : -1);
     const io::IoConfig io_cfg = io_config_from_cli(p);
-    auto idx = tree::IVFTreeIndex::open(p.get<std::string>("index"),
+    auto idx = sextant::tree::IVFTreeIndex::open(p.get<std::string>("index"),
         static_cast<uint64_t>(p.get<uint32_t>("cache-mb")) * 1024 * 1024,
         p.get<uint32_t>("cache-window-pct"), 0, false, &io_cfg);
     io::ZfsIoStats zfs_before{};
@@ -1924,7 +1955,7 @@ int cmd_sweep(int argc, char* argv[]) {
     }
     const bool dump = dump_w != 0;
 
-    auto idx = tree::IVFTreeIndex::open(p.get<std::string>("index"));
+    auto idx = sextant::tree::IVFTreeIndex::open(p.get<std::string>("index"));
 
     // Load queries (.fbin only — sweep is a benchmarking tool).
     const std::string query_path = p.get<std::string>("query");
@@ -3075,6 +3106,9 @@ void print_usage() {
               << "  tree-dump-decoded (internal/experimental) Decode every stored vector\n"
               << "              (lossy codes) to a row-id-indexed fp32 .fbin; optional --ref\n"
               << "              scores reconstruction error. --index --output --ref --threads\n"
+              << "  tree-lineage  Print a tree's recorded provenance: built-from\n"
+              << "              corpus, parent tree, carried pieces, PCA basis origin,\n"
+              << "              reconstruction generation, coder tag. --file\n"
               << "  fsck       Check a tree index file. --repair rebuilds the bitmap/free-list.\n";
 }
 
@@ -3119,6 +3153,8 @@ int main(int argc, char* argv[]) {
             return cmd_tree_dump_decoded(sub_argc, sub_argv.data());
         } else if (cmd == "trace") {
             return cmd_trace(sub_argc, sub_argv.data());
+        } else if (cmd == "tree-lineage") {
+            return cmd_tree_lineage(sub_argc, sub_argv.data());
         } else if (cmd == "fsck") {
             return cmd_fsck(sub_argc, sub_argv.data());
         } else if (cmd == "--help" || cmd == "-h" || cmd == "help") {

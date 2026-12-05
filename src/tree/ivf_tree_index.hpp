@@ -229,6 +229,15 @@ public:
         // instead of the exact moments PCA. Off by default
         // (`--legacy-sketch-pca`).
         bool legacy_sketch_pca = false;
+        /// Lineage provenance (manifest [lineage]): description of the
+        /// build input (source path, or "reconstructions:<tree>" for
+        /// --input-tree builds) and the reconstruction generation (0 =
+        /// originals; the caller derives parent generation + 1). Parent
+        /// tree uuid and carried pieces are derived from
+        /// anchor_quantifiers/carry_routing; the basis origin from
+        /// carry_pca / legacy_sketch_pca / pca_dims.
+        std::string lineage_built_from;
+        uint32_t lineage_generation = 0;
         Schema filter_schema;        // empty = no filter columns (today's behavior)
 
         /// Filter column data (Phase C). When non-empty, filter column values
@@ -616,6 +625,8 @@ public:
     /// per-vector quantized PCA plane instead of centroid distance.
     bool has_plane() const { return plane_ != nullptr; }
     const PlaneIndex* plane() const { return plane_.get(); }
+    /// Full manifest (uuid, params, [lineage] provenance).
+    const TreeManifest& manifest() const { return manifest_; }
 
     // --- INTERNAL: mutation (v3 seed; not public API) ---
     // The methods below (through the END marker) mutate an already-built

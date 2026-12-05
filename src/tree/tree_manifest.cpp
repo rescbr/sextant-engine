@@ -130,6 +130,23 @@ std::string manifest_to_toml(const TreeManifest& m) {
         root->insert("schema", schema_tbl);
     }
 
+    // [lineage]  (only when non-empty — absence is a valid "unknown")
+    if (!m.lineage.empty()) {
+        auto lin = cpptoml::make_table();
+        if (!m.lineage.built_from.empty())
+            lin->insert("built_from", m.lineage.built_from);
+        if (!m.lineage.parent_tree.empty())
+            lin->insert("parent_tree", m.lineage.parent_tree);
+        if (!m.lineage.carried.empty())
+            lin->insert("carried", m.lineage.carried);
+        if (!m.lineage.basis_origin.empty())
+            lin->insert("basis_origin", m.lineage.basis_origin);
+        lin->insert("generation", static_cast<int64_t>(m.lineage.generation));
+        if (!m.lineage.coder.empty())
+            lin->insert("coder", m.lineage.coder);
+        root->insert("lineage", lin);
+    }
+
     std::ostringstream ss;
     ss << *root;
     return ss.str();
@@ -280,6 +297,25 @@ TreeManifest manifest_from_toml(const std::string& toml) {
                 m.schema.columns.push_back(std::move(col));
             }
         }
+    }
+
+    // [lineage]  (optional; absent → default-constructed: provenance
+    // unknown. Additive section — read alongside format_version 2 without
+    // bumping it: nothing in the binary layout changes, and old trees
+    // legitimately have no lineage to report.)
+    if (auto lin = root->get_table("lineage")) {
+        if (auto v = lin->get_as<std::string>("built_from"))
+            m.lineage.built_from = *v;
+        if (auto v = lin->get_as<std::string>("parent_tree"))
+            m.lineage.parent_tree = *v;
+        if (auto v = lin->get_as<std::string>("carried"))
+            m.lineage.carried = *v;
+        if (auto v = lin->get_as<std::string>("basis_origin"))
+            m.lineage.basis_origin = *v;
+        if (auto v = lin->get_as<int64_t>("generation"))
+            m.lineage.generation = static_cast<uint32_t>(*v);
+        if (auto v = lin->get_as<std::string>("coder"))
+            m.lineage.coder = *v;
     }
 
     return m;

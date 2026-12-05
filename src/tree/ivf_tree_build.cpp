@@ -3172,6 +3172,46 @@ BuildResult write_tree_structure(TreeBuildContext& ctx, PageFile& file,
     manifest.schema = cfg.filter_schema;
     manifest.summary_size = summary_size;
 
+    // --- [lineage]: where this tree's fitted state came from ---
+    // Parent uuid: the carry/anchor tree (they must name the same tree
+    // when both are set; carry wins as the routing parent).
+    const IVFTreeIndex* lineage_parent =
+        cfg.carry_routing ? cfg.carry_routing : cfg.anchor_quantizers;
+    if (!cfg.lineage_built_from.empty())
+        manifest.lineage.built_from = cfg.lineage_built_from;
+    if (lineage_parent)
+        manifest.lineage.parent_tree = lineage_parent->tree_uuid();
+    {
+        std::string carried;
+        const IVFTreeIndex* car = cfg.carry_routing;
+        if (cfg.anchor_quantizers && !cfg.carry_routing)
+            carried = "quantizers";
+        if (car) {
+            auto push = [&](const char* p, bool on) {
+                if (!on) return;
+                if (!carried.empty()) carried += ",";
+                carried += p;
+            };
+            push("quantizers", cfg.anchor_quantizers != nullptr);
+            push("centroids", cfg.carry_centroids);
+            push("pca", cfg.carry_pca);
+            push("plane", cfg.carry_plane);
+            push("membership", cfg.carry_membership);
+        }
+        manifest.lineage.carried = carried;
+    }
+    if (ctx.pca_disabled || pca_dims == 0)
+        manifest.lineage.basis_origin = "none";
+    else if (cfg.carry_pca)
+        manifest.lineage.basis_origin = "carried";
+    else if (cfg.legacy_sketch_pca)
+        manifest.lineage.basis_origin = "sample-sketch";
+    else
+        manifest.lineage.basis_origin = "moments";
+    manifest.lineage.generation = cfg.lineage_generation;
+    manifest.lineage.coder =
+        params.quantizer_type + "/v1";
+
     // --- Write PCA routing blob ---
     // Layout: [pca_dims:u32][proj:pca_dims×dim f32][mean_proj:pca_dims f32]
     //         [root_centroids:k_root×pca_dims f32]

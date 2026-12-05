@@ -74,6 +74,41 @@ struct TreeManifest {
     // [schema]  (Phase A; empty = no filter columns)
     Schema schema;                 // empty = no filter columns
     uint32_t summary_size = 0;     // schema-determined summary size (0 = none)
+
+    // [lineage]  (design doc: "lineage per segment" — synthesis §3.2 /
+    // quantization-base P2). Records WHERE this tree's fitted state came
+    // from: the build input, the parent tree for rebuilds/carries, the
+    // routing-basis origin, and the reconstruction generation. Optional
+    // on disk: absent = pre-lineage tree, provenance unknown.
+    struct Lineage {
+        /// Build input: source path, or "reconstructions:<tree path>" when
+        /// built with --input-tree (generation >= 1 by definition).
+        std::string built_from;
+        /// Parent tree uuid for rebuilds/carries (--carry-routing /
+        /// --anchor-quantizers); empty = fresh build, no parent.
+        std::string parent_tree;
+        /// Comma list of carried pieces: quantizers,centroids,pca,plane,
+        /// membership (Gate-0d). Empty = nothing carried.
+        std::string carried;
+        /// Routing PCA basis origin: "moments" (exact, from the build
+        /// input's accumulated moments — the default), "sample-sketch"
+        /// (legacy randomized 20k sketch), "carried", "none" (no PCA).
+        std::string basis_origin;
+        /// Reconstruction generation: 0 = built from originals; +1 per
+        /// build from a tree's reconstructions. Drift/decay analysis keys
+        /// off this (gate 0 generation-decay results).
+        uint32_t generation = 0;
+        /// Coder family/version tag (quantizer family + coder format).
+        /// Fitted state is owned and carried per lineage (P2) — this is
+        /// the identity callers compare when mixing trees.
+        std::string coder;
+        bool empty() const {
+            return built_from.empty() && parent_tree.empty() &&
+                   carried.empty() && basis_origin.empty() &&
+                   generation == 0 && coder.empty();
+        }
+    };
+    Lineage lineage;
 };
 
 /// Serialize a TreeManifest to a TOML string.
