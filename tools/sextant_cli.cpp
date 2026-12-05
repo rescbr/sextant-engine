@@ -232,8 +232,10 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
          "originals. Taken in the same pass as the training sample.", false, "");
     p.add<std::string>("pca-from-moments", 0,
          "take the routing PCA basis and mean from an SQMM moments file of "
-         "ORIGINALS (cov = sum xx^T/n - mu mu^T, exact Jacobi) instead of the "
-         "20k sample. Mutually exclusive with --carry-pca.", false, "");
+         "ORIGINALS (cov = sum xx^T/n - mu mu^T, exact Jacobi). This is the "
+         "DEFAULT basis since the exact-PCA flip (basis accumulated over the "
+         "build input); the flag is an override for reusing moments computed "
+         "elsewhere. Mutually exclusive with --carry-pca.", false, "");
     p.add<uint32_t>("k-root", 0, "Root branching factor (0=auto)", false, 0);
     p.add<uint32_t>("leaf-capacity", 0, "Max vectors per leaf", false, 5000);
     p.add<uint64_t>("stage-budget-mb", 0,
@@ -254,7 +256,7 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
         "thread-spawn boundaries in the streaming passes)", false, 2048);
     p.add<uint16_t>("pq4-m", 0, "PQ subquantizers (0=dim/4)", false, 0);
     p.add<uint32_t>("pq-bits", 0, "PQ bits (4 or 8)", false, 4);
-    p.add<std::string>("quantizer", 0, "scalar_shape / scalar_lloydmax / scalar_uniform / pq / prq / local_pq / anisotropic_pq", false, "scalar_shape");
+    p.add<std::string>("quantizer", 0, "scalar_shape / scalar_lloydmax / scalar_uniform / local_scalar / pq / prq / local_pq / anisotropic_pq", false, "local_scalar");
     p.add<uint32_t>("prq-nsplits", 0,
         "PRQ nsplits (sub-space count) for --quantizer prq. 0 = auto. "
         "Must divide both dim and m4.", false, 0);
@@ -3036,6 +3038,12 @@ void print_usage() {
               << "Commands:\n"
               << "  build-tree  Build a hierarchical IVF tree index (single file).\n"
               << "              (alias for build-tree-pca, the PCA streaming build)\n"
+              << "              Default: local_scalar codes + exact PCA routing basis\n"
+              << "              (moments over the build input). Generational rebuilds:\n"
+              << "              --carry-routing with --carry-centroids / --carry-pca /\n"
+              << "              --carry-plane / --carry-membership; grid anchoring via\n"
+              << "              --anchor-quantizers; moments via --moments-out /\n"
+              << "              --pca-from-moments. Run `sextant build-tree --help`.\n"
               << "  tree-search Search a tree index. Computes recall if --ground-truth.\n"
               << "              --index --query --topk --n-probe --fastscan-w\n"
               << "              --adaptive-probe-gap --ground-truth --threads\n"

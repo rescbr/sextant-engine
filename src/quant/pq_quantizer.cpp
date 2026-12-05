@@ -539,16 +539,17 @@ std::vector<float> compute_pca_rotation_public(const float* samples, uint64_t n,
                                                 std::vector<double>* eigvals_out) {
     if (n < 2 || dim == 0) return {};
 
-    // --- Randomized SVD (Halko et al.) for top-k principal components ---
-    // Instead of forming the full dim×dim covariance and eigendecomposing
-    // (O(dim³) Jacobi = ~20s for dim=768), we use randomized projection:
+    // --- Randomized sketch, NOT exact PCA (see the header comment) ---
+    // A single randomized projection with no QR orthonormalization and no
+    // power iteration:
     //   1. Center the data
-    //   2. Project onto k random Gaussian directions → Y (n × k)
-    //   3. QR-orthonormalize Y → Q (dim × k)
-    //   4. Form B = Q^T Cov Q (k × k — tiny)
-    //   5. Eigendecompose B (k × k — milliseconds)
-    //   6. Eigenvectors of Cov ≈ Q × eigvecs(B)
-    // Cost: O(n × dim × k) for projection, O(k³) for eigendecomposition.
+    //   2. Project onto p random Gaussian directions → Y (n × p)
+    //   3. G = YᵀY/(n−1) (p × p Gram matrix)
+    //   4. Eigendecompose G (milliseconds)
+    //   5. Map eigenvectors back through Ω and renormalize
+    // The result is the projection of the true eigenvectors onto a p-dim
+    // random subspace; "eigvals_out" are on the wrong scale. Do not use this
+    // where an exact basis matters — use compute_pca_rotation_from_moments.
 
     const uint32_t k = std::min(std::min(dim, 128u), static_cast<uint32_t>(n));
     const uint32_t p = std::min(dim, k + 16);  // oversample for accuracy

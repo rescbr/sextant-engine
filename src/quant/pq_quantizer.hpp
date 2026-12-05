@@ -12,10 +12,19 @@
 
 namespace sextant {
 
-/// Compute the PCA rotation matrix (dim × dim, row-major) from a sample.
-/// Returns R = V^T where C = V Λ V^T is the eigendecomposition of the sample
-/// covariance. Rows of R are eigenvectors ordered by descending eigenvalue.
-/// On failure (degenerate covariance, n < 2), returns empty.
+/// Compute a PCA rotation matrix (dim × dim, row-major) from a sample.
+/// NOTE: despite the name and past doc claims, this is NOT an exact
+/// eigendecomposition of the sample covariance. It is a single randomized
+/// sketch: Y = (X − μ)·Ω with p = min(dim, 128+16) Gaussian columns and no
+/// QR orthonormalization and no power iteration, so the returned directions
+/// capture only ~p/dim of each true eigenvector, `eigvals_out` are
+/// eigenvalues of a projected Gram matrix (~100× off the covariance scale),
+/// and rows ≥ 128 are zeros. Measured on cohere10m: top-32 rows hold 10.7 %
+/// of the sample variance where the true top-32 hold 63.0 %.
+/// Kept only as a degenerate-input fallback (n < 2 has no moments) and for
+/// callers that explicitly want the sketch; the engine's routing basis is
+/// `compute_pca_rotation_from_moments` (exact Jacobi) since the 2026-12-04
+/// default flip (quantization-base.md §C.0). Returns empty on failure.
 std::vector<float> compute_pca_rotation_public(const float* samples, uint64_t n,
                                                 uint32_t dim,
                                                 std::vector<double>* eigvals_out = nullptr);

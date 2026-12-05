@@ -635,6 +635,24 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
     const bool want_hist = cfg.hist_sinks && !cfg.hist_sinks->empty();
     std::vector<float> hist_lo(dim, std::numeric_limits<float>::infinity());
     std::vector<float> hist_hi(dim, -std::numeric_limits<float>::infinity());
+    // Default routing basis (quantization-base §C.0, exact-pca-handoff):
+    // the exact top-k PCA from moments of ALL input rows, not the
+    // randomized sketch of the 20k sample. The accumulator rides the SAME
+    // streaming pass the reservoir sample already takes (one extra
+    // dim·(dim+1)/2 fp64 FMA per row, threaded). Identical math to
+    // --pca-from-moments: a default build and a --moments-out +
+    // --pca-from-moments build of the same input produce the same basis bit
+    // for bit. Skipped under ANY --carry-routing arm (the carry arms keep
+    // their gate-0d semantics bit for bit — carried centroids live in the
+    // carried basis, and a non-pca carry arm keeps its previous refit),
+    // or supplied (--pca-from-moments), or PCA routing is disabled.
+    const bool want_moments_basis =
+        !ctx.pca_disabled && !cfg.moments_in && !cfg.carry_routing;
+    std::unique_ptr<MomentAccumulator> basis_moments;
+    MomentAccumulator* moments_acc = cfg.moments_out;
+    if (want_moments_basis) {
+        basis_moments = std::make_unique<MomentAccumulator>(dim);
+    }
     {
         ctx.source.reset();
         Chunk chunk;
@@ -651,8 +669,10 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
         const uint32_t moment_threads =
             cfg.num_threads ? cfg.num_threads : std::thread::hardware_concurrency();
         while (ctx.source.next(chunk)) {
-            if (cfg.moments_out)
-                cfg.moments_out->add_block(chunk.vectors, chunk.count, moment_threads);
+            if (basis_moments)
+                basis_moments->add_block(chunk.vectors, chunk.count, moment_threads);
+            else if (moments_acc)
+                moments_acc->add_block(chunk.vectors, chunk.count, moment_threads);
             for (uint32_t i = 0; i < chunk.count; ++i) {
                 const float* v = chunk.vectors + size_t(i) * dim;
                 if (want_hist) {
@@ -681,6 +701,10 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
         }
         sample = std::move(reservoir);
         ctx.source.reset();
+        // --moments-out on a default build: hand the same moments to the
+        // caller's sink as well (one merge, exact).
+        if (basis_moments && cfg.moments_out)
+            cfg.moments_out->merge(*basis_moments);
     }
 
     // Gate-0c: per-dimension histograms of the build input at every
@@ -831,20 +855,16 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
     }
     ctx.metrics.stop(m_sample);
 
-    // --- 2. Compute PCA (reuse existing compute_pca_rotation_public) ---
+    // --- 2. Compute the routing PCA basis ---
+    // Priority: carried basis (gate 0d) > --pca-from-moments > moments of
+    // this build's input (default, exact Jacobi) > identity (PCA disabled).
+    // The final fallback below (compute_pca_rotation_public) is a randomized
+    // sketch kept only for degenerate inputs where no moments exist (n < 2).
     const auto t_pca = std::chrono::steady_clock::now();
     auto m_pca = ctx.metrics.start("pca");
 
-    // compute_pca_rotation_public returns the full dim×dim rotation R,
-    // with rows sorted by descending eigenvalue. We take the top pca_dims rows.
-    // NOTE: this modifies `sample` (centers it). We re-read the sample for
-    // PCA projection below using the rotation + original sample (re-read from
-    // the uncentered copy we saved above? Actually compute_pca_rotation_public
-    // takes samples and centers internally; it doesn't modify the input).
-    // Wait — compute_pca_rotation_public does NOT modify `sample` (it reads
-    // const float*). But we already centered sample at line ~1867 above in
-    // the old code. Since we removed that, sample is still the raw FP32 sample.
-    // Good — the function handles centering internally.
+    // All branches return R (dim × dim, row-major, rows sorted by descending
+    // eigenvalue); we take the top pca_dims rows below.
     std::vector<double> eigvals;
     std::vector<float> rotation;
     if (carry && carry->pca) {
@@ -854,6 +874,17 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
                     rotation.begin());
         spdlog::info("[sextant] carry: PCA basis carried from the previous "
                      "generation ({} dims, not refit)", pca_dims);
+    } else if (basis_moments && !basis_moments->empty()) {
+        // Default: exact PCA from moments of ALL input rows accumulated in
+        // the sample pass (bit-identical to --pca-from-moments on the same
+        // input — same accumulator, same threading, same Jacobi).
+        std::vector<double> sxx;
+        basis_moments->sum_xx(sxx);
+        rotation = compute_pca_rotation_from_moments(
+            basis_moments->sum_x(), sxx.data(), basis_moments->n(), dim, &eigvals);
+        spdlog::info("[sextant] build_streaming_pca: exact PCA basis from "
+                     "moments of {} input rows (default; the 20k-sample "
+                     "sketch is retired)", basis_moments->n());
     } else if (cfg.moments_in && !cfg.moments_in->empty()) {
         // Moments PCA: cov = Σxxᵀ/n − μμᵀ of ORIGINALS → exact Jacobi.
         std::vector<double> sxx;
@@ -890,7 +921,10 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
         for (uint16_t d = 0; d < dim; ++d)
             mean[d] += sample[i * dim + d];
     for (uint16_t d = 0; d < dim; ++d) mean[d] /= train_n;
-    if (!carry && cfg.moments_in && !cfg.moments_in->empty()) {
+    if (!carry && basis_moments && !basis_moments->empty()) {
+        const std::vector<double> mmean = basis_moments->mean();
+        for (uint16_t d = 0; d < dim; ++d) mean[d] = mmean[d];
+    } else if (!carry && cfg.moments_in && !cfg.moments_in->empty()) {
         const std::vector<double> mmean = cfg.moments_in->mean();
         for (uint16_t d = 0; d < dim; ++d) mean[d] = mmean[d];
     }
