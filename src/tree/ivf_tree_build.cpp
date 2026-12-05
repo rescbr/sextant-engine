@@ -1054,8 +1054,10 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
     } else {
         for (uint32_t c = 0; c < k_root; ++c) {
             const uint32_t src = (c * train_n) / k_root;
+            const float* base = sample_pca.data();
             root_centroids_pca[c].assign(
-                &sample_pca[src * pca_dims], &sample_pca[(src + 1) * pca_dims]);
+                base + size_t(src) * pca_dims,
+                base + size_t(src + 1) * pca_dims);
         }
     }
 
@@ -1077,9 +1079,10 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
         for (uint32_t c = 0; c < k_root; ++c) {
             if (assigns[c].empty()) {
                 uint32_t src = (c * 7919 + 1) % train_n;
+                const float* base = sample_pca.data();
                 root_centroids_pca[c].assign(
-                    &sample_pca[src * pca_dims],
-                    &sample_pca[(src + 1) * pca_dims]);
+                    base + size_t(src) * pca_dims,
+                    base + size_t(src + 1) * pca_dims);
                 continue;
             }
             std::vector<double> sum(pca_dims, 0.0);
