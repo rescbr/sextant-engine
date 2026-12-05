@@ -54,13 +54,41 @@ extent (prefix/suffix region):
 
 ### 3. Mutation semantics
 
+> **2026-12-05 (tier-0a) — implemented + corrected.** The measured
+> behavior (docs/mutation-gates-results.md) sharpened this section:
+>
+> - **Verbatim code carry, never re-encode.** The b1g sign codes of a
+>   leaf's existing members are the float-vector ground truth for the
+>   stage-1 leaf-max statistic; the statistic's cross-leaf dynamic range
+>   is only a few percent, so re-encoding survivors from decoded leaf
+>   vectors (~2.7% sign-bit flips on culturax T2) scrambles the
+>   proposal ranking entirely. Insert appends new lanes (float-encoded,
+>   same as build); delete/vacuum/split compact slots by carrying the
+>   original nibbles verbatim (`carry_plane_row`,
+>   src/tree/ivf_tree_mutate.cpp). The earlier "tombstone/carry"
+>   variant that copied whole rows without recompacting slots broke the
+>   slot↔member alignment the sweep assumes — the carry here lands
+>   every survivor exactly at its new slot.
+> - **v1→v2 migration at first commit** (`migrate_plane_v2_`): a v1
+>   blob tree's leaf-major block offsets are frozen at build time;
+>   after ANY count-changing commit the sweep's bind(current counts)
+>   offsets no longer match the blob and every leaf after the first
+>   mutated one reads its neighbor's rows. At the first commit all
+>   still-blob-only leaves get their region appended verbatim to their
+>   extent and the plane header flips to the v2 layout (blocks_bytes
+>   zeroed per parse validation). Unmutated trees never migrate —
+>   static search is bit-identical. The dead blob extent is left in
+>   place (reclaim deferred).
+
 - **Insert**: encode the plane row at insert time (basis RAM-resident;
   projection + nibble encode is trivial) and append alongside the code
-  in the existing leaf-growth path.
+  in the existing leaf-growth path. Original rows' codes are copied
+  from the leaf extent (or, pre-migration, the blob) verbatim.
 - **Split**: rows redistribute with codes through the existing split
-  machinery, extended by one region.
-- **Delete**: tombstone conservatively — stale rows over-propose
-  candidates (recall-safe, small QPS cost); vacuum compacts rows.
+  machinery, extended by one region — as a verbatim nibble carry from
+  the parent leaf (group[i] is the member's old slot), not a re-encode.
+- **Delete**: survivors compact with verbatim code carry; vacuum
+  compacts rows and repairs summaries only (it is recall-neutral).
 - **Rebalance** (new; explicitly scoped out of v1, in for v2):
   threshold-triggered incremental Lloyd —
   - recompute leaf centroids from live members during any pass that

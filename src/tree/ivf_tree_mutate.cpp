@@ -66,6 +66,46 @@ void IVFTreeIndex::ensure_plane_writer_() {
     plane_writer_->adopt(*plane_);
 }
 
+void IVFTreeIndex::ensure_blob_plane_() {
+    if (blob_plane_ || superblock_.plane_pages() == 0) return;
+    io::Buf buf = debug_plane_extent();  // pooled read; copied out below
+    blob_plane_bytes_.assign(
+        reinterpret_cast<const uint8_t*>(buf.data()),
+        reinterpret_cast<const uint8_t*>(buf.data()) + buf.size());
+    blob_plane_ = PlaneIndex::parse(blob_plane_bytes_.data(),
+                                    blob_plane_bytes_.size());
+    if (blob_plane_) blob_plane_->bind(leaf_counts_);
+}
+
+namespace {
+/// Bytes of leaf `count`'s plane rows (blocks + pv alphas).
+inline uint64_t plane_region_bytes(const PlaneMeta& m, uint32_t count);
+}
+
+const uint8_t* IVFTreeIndex::plane_rows_src_(
+    uint32_t leaf_id, const std::vector<uint8_t>& leaf_buf,
+    uint64_t* bytes_out) {
+    *bytes_out = 0;
+    if (!plane_) return nullptr;
+    const auto* lh = reinterpret_cast<const TreeLeafHeader*>(
+        leaf_buf.data());
+    if (lh->plane_offset != 0) {
+        *bytes_out = plane_region_bytes(
+            plane_->meta(), static_cast<uint32_t>(lh->count));
+        return leaf_buf.data() + lh->plane_offset;
+    }
+    // v1 (blob) layout: the leaf's plane rows live in the blob extent —
+    // carry them out VERBATIM. Zero-filling the region here (the old
+    // behavior) erased every original row's sign codes: all pre-existing
+    // rows scored a constant (all-zero nibbles), so the stage-1 leaf-max
+    // ranking collapsed to "most extreme appended lanes" (measured as
+    // strict recall 0.886 → 0.44 at f=0.1 on culturax T2).
+    ensure_blob_plane_();
+    if (!blob_plane_ || leaf_id >= leaf_counts_.size()) return nullptr;
+    *bytes_out = plane_region_bytes(plane_->meta(), leaf_counts_[leaf_id]);
+    return blob_plane_->debug_block_ptr(leaf_id);
+}
+
 namespace {
 /// Bytes of leaf `count`'s plane rows (blocks + pv alphas).
 inline uint64_t plane_region_bytes(const PlaneMeta& m, uint32_t count) {
@@ -77,6 +117,52 @@ inline uint64_t plane_region_bytes(const PlaneMeta& m, uint32_t count) {
                 ? static_cast<uint64_t>(count) * 2 : 0);
 }
 inline uint64_t align64(uint64_t v) { return (v + 63) & ~uint64_t(63); }
+
+inline uint64_t load_u64(const uint8_t* p) {
+    uint64_t v;
+    std::memcpy(&v, p, 8);
+    return v;
+}
+inline void store_u64(uint8_t* p, uint64_t v) {
+    std::memcpy(p, &v, 8);
+}
+
+/// Verbatim b1g plane-row carry: copy row `src_slot` of `src` (FastScan
+/// lane-interleaved nibble blocks) to row `dst_slot` of `dst` (zeroed
+/// region; other lanes untouched). Preserves the stored sign codes
+/// bit-exactly — re-encoding from decoded leaf vectors instead would
+/// bake reconstruction noise into the stage-1 leaf-max statistic
+/// (measured stage-1 coverage collapse; see
+/// docs/mutation-gates-results.md).
+inline void carry_plane_row(const PlaneMeta& m, uint32_t block_bytes,
+                            const uint8_t* src, uint32_t src_slot,
+                            uint8_t* dst, uint32_t dst_slot) {
+    const uint32_t G = m.rank / 4;
+    const uint32_t sb = src_slot / 32, sl = src_slot % 32;
+    const uint32_t db = dst_slot / 32, dl = dst_slot % 32;
+    const uint8_t sni = static_cast<uint8_t>(sl % 16);
+    const uint8_t dni = static_cast<uint8_t>(dl % 16);
+    const bool shi = sl >= 16, dhi = dl >= 16;
+    for (uint32_t g = 0; g < G; ++g) {
+        const uint8_t b =
+            src[static_cast<uint64_t>(sb) * block_bytes + g * 16 + sni];
+        const uint8_t nib = shi ? static_cast<uint8_t>(b >> 4)
+                                : static_cast<uint8_t>(b & 0x0Fu);
+        uint8_t* d =
+            dst + static_cast<uint64_t>(db) * block_bytes + g * 16 + dni;
+        *d = dhi
+            ? static_cast<uint8_t>((*d & 0x0Fu) | (nib << 4))
+            : static_cast<uint8_t>((*d & 0xF0u) | nib);
+    }
+}
+
+/// Carry a whole survivor list (survivors[s] -> slot s).
+inline void carry_plane_rows(const PlaneMeta& m, uint32_t block_bytes,
+                             const uint8_t* src, uint8_t* dst,
+                             const std::vector<uint32_t>& survivors) {
+    for (uint32_t i = 0; i < survivors.size(); ++i)
+        carry_plane_row(m, block_bytes, src, survivors[i], dst, i);
+}
 }  // namespace
 
 // --- Route a vector to its nearest leaf_id ---
@@ -378,8 +464,103 @@ void IVFTreeIndex::rebuild_pca_leaf_centroids_() {
     }
 }
 
+// ===========================================================================
+// migrate_plane_v2_: one-time v1(blob) -> v2(per-leaf) routing-plane
+// migration at the first commit that follows a leaf-rewriting mutation.
+//
+// The v1 blob's leaf-major block offsets are FROZEN at build time, while
+// the stage-1 sweep binds them against the CURRENT leaf counts: after any
+// count-changing commit (insert append / delete compaction) every leaf
+// after the first mutated one reads its NEIGHBOR's rows, and the leaf-max
+// proposal ranking collapses to cross-contaminated noise (measured:
+// strict recall@10 0.886 -> 0.44 at f=0.1 on culturax T2; vacuum-only
+// commits, which change no counts, are recall-neutral). Per-leaf extents
+// address their own rows, so once leaves carry plane rows the sweep must
+// run in the v2 layout.
+//
+// Every leaf that lacks in-extent plane rows gets its blob region
+// appended VERBATIM (same code carry as the mutation paths), then the
+// plane header's v2-layout flag flips. Unmutated trees never run this —
+// static search stays bit-identical. The blob extent itself is left in
+// place (dead space; reclaim deferred).
+// ===========================================================================
+void IVFTreeIndex::migrate_plane_v2_(PageAllocator& alloc) {
+    if (!plane_ || plane_->v2_layout()) return;
+    if (leaf_table_.empty()) return;
+
+    // 1. Append each still-blob-only leaf's plane region to its extent.
+    uint32_t migrated = 0, bad_magic = 0, with_rows = 0;
+    for (uint32_t lid = 0; lid < leaf_table_.size(); ++lid) {
+        const auto& e = leaf_table_[lid];
+        if (e.page == kInvalidPage) continue;
+        // Cheap per-leaf header read decides (the in-memory cache can be
+        // stale within this commit).
+        std::vector<uint8_t> hdr(kPageSize, 0);
+        file_.read_pages(e.page, 1, hdr.data());
+        const auto* lh0 = reinterpret_cast<const TreeLeafHeader*>(
+            hdr.data());
+        if (lh0->magic != kTreeLeafMagic) { ++bad_magic; continue; }
+        if (lh0->plane_offset != 0) { ++with_rows; continue; }
+
+        std::vector<uint8_t> buf = read_leaf_(lid);
+        auto* lh = reinterpret_cast<TreeLeafHeader*>(buf.data());
+        uint64_t src_bytes = 0;
+        const uint8_t* src = plane_rows_src_(lid, buf, &src_bytes);
+        if (src == nullptr || src_bytes == 0) continue;
+        const uint64_t plane_off =
+            align64(static_cast<uint64_t>(lh->extent_pages) * kPageSize);
+        const uint32_t new_pages = static_cast<uint32_t>(
+            (plane_off + align64(src_bytes) + kPageSize - 1) / kPageSize);
+        buf.resize(static_cast<size_t>(new_pages) * kPageSize, 0);
+        std::memcpy(buf.data() + plane_off, src, src_bytes);
+        // re-derive: resize() may reallocate (lh aliases buf.data()).
+        lh = reinterpret_cast<TreeLeafHeader*>(buf.data());
+        lh->plane_offset = static_cast<uint32_t>(plane_off);
+        lh->extent_pages = new_pages;
+        lh->header_crc = header_crc(lh, offsetof(TreeLeafHeader,
+                                                 header_crc));
+        write_leaf_(lid, buf, new_pages, alloc);
+        ++migrated;
+    }
+    spdlog::info("[sextant] plane: migrate: migrated={} with_rows={} "
+                 "bad_magic={}", migrated, with_rows, bad_magic);
+
+    // 2. Flip the plane header's v2-layout flag once leaves carry rows
+    //    (PlaneHeaderDisk: magic u32, version u32, encoding u8, flags u8
+    //    at offset 9: bit0 alpha, bit1 v2 layout).
+    if (superblock_.plane_pages() == 0) return;
+    const uint32_t hdr_pages =
+        static_cast<uint32_t>((plane_->header_bytes() + kPageSize - 1) /
+                              kPageSize);
+    std::vector<uint8_t> hdr(static_cast<size_t>(hdr_pages) * kPageSize, 0);
+    file_.read_pages(superblock_.plane_page(), hdr_pages, hdr.data());
+    if ((hdr[9] & 0x02) == 0) {
+        hdr[9] |= 0x02;
+        // v2 parse validates blocks_bytes == 0 && n_blocks == 0
+        // (blocks now live in the leaf extents) — patch the header
+        // fields, not just the flag.
+        const uint64_t cb_off = load_u64(hdr.data() + 48);
+        const uint64_t cb_bytes = load_u64(hdr.data() + 56);
+        store_u64(hdr.data() + 72, 0);   // alpha_bytes
+        store_u64(hdr.data() + 80, cb_off + cb_bytes);  // blocks_off
+        store_u64(hdr.data() + 88, 0);   // blocks_bytes
+        store_u64(hdr.data() + 96, 0);   // n_blocks
+        file_.write_pages(superblock_.plane_page(), hdr_pages, hdr.data());
+        spdlog::info("[sextant] plane: header flipped to v2 (per-leaf) "
+                     "layout");
+        // Refresh the in-memory plane so the SAME writable handle sweeps
+        // in the v2 layout (measure-without-reopen paths would otherwise
+        // keep the stale blob addressing for the handle's lifetime).
+        if (auto np = PlaneIndex::parse(hdr.data(), hdr.size())) {
+            np->bind(leaf_counts_);
+            plane_ = std::move(np);
+        }
+    }
+}
+
 void IVFTreeIndex::commit_mutable_(PageAllocator& alloc,
                                    bool structure_changed) {
+    if (plane_) migrate_plane_v2_(alloc);
     // Rewrite the leaf table blob.
     const PageId old_lt_page = superblock_.leaf_table_page();
     const uint32_t old_lt_pages = superblock_.leaf_table_pages();
@@ -591,11 +772,16 @@ uint32_t IVFTreeIndex::split_leaf_(uint32_t leaf_id, PageAllocator& alloc) {
         } else {
             nlh->filter_columns_offset = 0;
         }
-        // Plane rows: re-encoded from the group's DECODED vectors (the
-        // original fp32 vectors are not available in a split) — deviation
-        // from the build path noted in docs/mutation-gates-results.md.
+        // Plane rows: VERBATIM CARRY from the old leaf (group[i] is the
+        // member's old slot). Re-encoding from decoded vectors would feed
+        // reconstruction noise into the stage-1 leaf-max statistic (see
+        // delete_batch / docs/mutation-gates-results.md); the fp32
+        // originals are not available in a split, but the stored sign
+        // codes are and they carry exactly.
         if (plane_) {
-            ensure_plane_writer_();
+            uint64_t old_plane_bytes = 0;
+            const uint8_t* old_plane =
+                plane_rows_src_(leaf_id, old_buf, &old_plane_bytes);
             auto* plh = reinterpret_cast<TreeLeafHeader*>(nb.data());
             const LeafGeometry gg = coder_->geometry(plh);
             const uint64_t plane_off = align64(
@@ -603,11 +789,10 @@ uint32_t IVFTreeIndex::split_leaf_(uint32_t leaf_id, PageAllocator& alloc) {
                           : gg.rowids_offset +
                                 static_cast<uint64_t>(gc) * sizeof(RowId));
             uint8_t* region = nb.data() + plane_off;
-            std::vector<float> pr(plane_->meta().rank);
-            for (uint32_t i = 0; i < gc; ++i) {
-                plane_writer_->project(
-                    gvecs.data() + static_cast<size_t>(i) * dim, pr.data());
-                plane_writer_->encode_row_raw(region, i, pr.data());
+            if (old_plane) {
+                carry_plane_rows(plane_->meta(),
+                                 plane_->debug_block_bytes(), old_plane,
+                                 region, group);
             }
             plh->plane_offset = static_cast<uint32_t>(plane_off);
         }
@@ -958,9 +1143,9 @@ void IVFTreeIndex::insert_batch(const std::vector<InsertPoint>& points) {
         // independent and old tail lanes are zero-coded, so appended
         // rows take slots [old_count, new_count) without moving stored
         // rows).
-        const uint64_t old_plane_bytes =
-            (plane_ && lh->plane_offset != 0)
-                ? plane_region_bytes(plane_->meta(), old_count) : 0;
+        uint64_t old_plane_bytes = 0;
+        const uint8_t* old_plane = plane_
+            ? plane_rows_src_(leaf_id, buf, &old_plane_bytes) : nullptr;
         const uint64_t new_plane_bytes =
             plane_ ? align64(plane_region_bytes(plane_->meta(), new_count))
                    : 0;
@@ -1017,9 +1202,8 @@ void IVFTreeIndex::insert_batch(const std::vector<InsertPoint>& points) {
             const uint64_t plane_off = align64(g2.rowids_offset +
                 static_cast<uint64_t>(new_count) * sizeof(RowId));
             uint8_t* region = nb.data() + plane_off;
-            if (old_plane_bytes > 0)
-                std::memcpy(region, buf.data() + lh->plane_offset,
-                            old_plane_bytes);
+            if (old_plane && old_plane_bytes > 0)
+                std::memcpy(region, old_plane, old_plane_bytes);
             std::vector<float> pr(plane_->meta().rank);
             for (uint32_t ai = 0; ai < indices.size(); ++ai) {
                 plane_writer_->project(points[indices[ai]].vector,
@@ -1167,9 +1351,8 @@ void IVFTreeIndex::delete_batch(const std::vector<RowId>& row_ids) {
             : 0;
 
         const uint64_t del_plane_bytes =
-            (plane_ && lh->plane_offset != 0)
-                ? align64(plane_region_bytes(plane_->meta(), new_count))
-                : 0;
+            plane_ ? align64(plane_region_bytes(plane_->meta(), new_count))
+                   : 0;
         const uint32_t new_npg = static_cast<uint32_t>(
             (coder_->extent_bytes(new_count, summary_size, old_filter_bytes) +
              del_plane_bytes + kPageSize - 1) / kPageSize);
@@ -1205,14 +1388,21 @@ void IVFTreeIndex::delete_batch(const std::vector<RowId>& row_ids) {
                                  new_count, manifest_.schema, new_cols);
         }
 
-        // --- Plane rows: RE-ENCODE the survivors at their new slots ---
-        // (verbatim carry would leave deleted rows' encodings at slots the
-        // sweep now scores against compacted members — measured as a hard
-        // stage-1 ranking collapse on culturax T2, recall 0.95 -> 0.44 at
-        // f=0.1). The decoded vectors are reconstructions; the drift is
-        // measured in docs/mutation-gates-results.md.
-        if (plane_ && lh->plane_offset != 0) {
-            ensure_plane_writer_();
+        // --- Plane rows: VERBATIM CARRY of the survivors at their new
+        // slots. The stored sign codes are the float-vector ground truth
+        // for stage-1; re-encoding them from decoded leaf vectors would
+        // bake reconstruction noise (2.7% sign-bit flips on culturax T2)
+        // into the leaf-max statistic, whose cross-leaf dynamic range is
+        // only a few percent — the ranking then collapses to noise
+        // (strict recall 0.886 -> 0.43 at f=0.1; see
+        // docs/mutation-gates-results.md). (An earlier "carry" variant
+        // copied whole rows WITHOUT recompacting slots, misaligning
+        // slot <-> member — that variant is what verbatim carry here
+        // replaces; survivors land exactly at their new slots.)
+        if (plane_) {
+            uint64_t old_plane_bytes = 0;
+            const uint8_t* old_plane =
+                plane_rows_src_(leaf_id, buf, &old_plane_bytes);
             const LeafGeometry gg = coder_->geometry(nlh);
             const uint64_t plane_off = align64(
                 (old_filter_bytes > 0)
@@ -1220,12 +1410,10 @@ void IVFTreeIndex::delete_batch(const std::vector<RowId>& row_ids) {
                     : gg.rowids_offset +
                           static_cast<uint64_t>(new_count) * sizeof(RowId));
             uint8_t* region = nb_buf.data() + plane_off;  // zeroed
-            std::vector<float> pr(plane_->meta().rank);
-            std::vector<float> dec(manifest_.dim);
-            for (uint32_t i = 0; i < new_count; ++i) {
-                coder_->decode_one(buf.data(), survivors[i], dec.data());
-                plane_writer_->project(dec.data(), pr.data());
-                plane_writer_->encode_row_raw(region, i, pr.data());
+            if (old_plane) {
+                carry_plane_rows(plane_->meta(),
+                                 plane_->debug_block_bytes(), old_plane,
+                                 region, survivors);
             }
             nlh->plane_offset = static_cast<uint32_t>(plane_off);
         }

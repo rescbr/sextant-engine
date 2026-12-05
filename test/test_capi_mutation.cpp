@@ -10,7 +10,14 @@
 
 #include <sextant/sextant_c.h>
 
+#include "tree/ivf_tree_index.hpp"
+#include "tree/plane.hpp"
+
+#include "tree/ivf_tree_index.hpp"
+#include "tree/plane.hpp"
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -286,4 +293,146 @@ TEST(CApiMutation, ErrorPaths) {
                                    sizeof(fx.err)), -1);
     EXPECT_EQ(sextant_insert_batch(fx.idx, one.data(), 0, fx.err,
                                    sizeof(fx.err)), -1);
+}
+
+using namespace sextant::tree;
+using sextant::tree::IVFTreeIndex;
+using sextant::tree::PlaneEncoding;
+using sextant::tree::PlaneWriter;
+
+namespace {
+
+double base_recall_at10(TreeFixture& fx,
+                        const std::vector<std::vector<float>>& queries,
+                        const std::vector<std::array<uint64_t, 10>>& gt,
+                        float probe_fraction) {
+    sextant_search_opts sopts = sextant_default_search_opts();
+    sopts.k = 10;
+    sopts.probe_fraction = probe_fraction;
+    sopts.rerank = 1;
+    int hits = 0;
+    for (size_t qi = 0; qi < queries.size(); ++qi) {
+        std::vector<uint64_t> ids(10);
+        std::vector<float> dists(10);
+        const int32_t got =
+            sextant_search(fx.idx, queries[qi].data(), &sopts, ids.data(),
+                           dists.data(), 10, nullptr, 0);
+        if (got <= 0) return -1.0;
+        std::vector<uint64_t> top(std::min<size_t>(10, got));
+        for (int32_t i = 0; i < got && i < 10; ++i) top[i] = ids[i];
+        std::sort(top.begin(), top.end());
+        for (int j = 0; j < 10; ++j)
+            if (std::binary_search(top.begin(), top.end(), gt[qi][j]))
+                ++hits;
+    }
+    return static_cast<double>(hits) /
+           static_cast<double>(queries.size() * 10);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Regression (tier-0a): a leaf-rewriting mutation must carry the
+// routing-plane sign codes VERBATIM and migrate the tree to the per-leaf
+// (v2) plane layout at commit.
+//
+// Pre-fix, the first mutation commit of a v1 (blob) plane tree zeroed
+// every original row's plane codes and the stage-1 sweep kept addressing
+// the stale blob with post-mutation counts (cross-leaf contamination);
+// the leaf-max proposal ranking collapsed and strict recall@10 fell
+// 0.886 -> 0.44 at f=0.1 on culturax T2.
+// ---------------------------------------------------------------------------
+
+TEST(CApiMutation, PlaneCarryAndV2MigrationOnInsert) {
+    TreeFixture fx("local_scalar", 500);
+    constexpr uint32_t kNewN = 600;  // 30% skew: a far-away new cluster
+    auto extra = make_corpus(kNewN, 123, fx.centers);
+    for (uint32_t i = 0; i < kNewN; ++i)
+        for (uint32_t d = 0; d < kDim; ++d)
+            extra[static_cast<size_t>(i) * kDim + d] *= 6.0f;
+    fx.data.insert(fx.data.end(), extra.begin(), extra.end());
+
+    // Expected codes of base row 0: fresh re-encode through the adopted
+    // writer (build-time semantics; row 0's leaf is untouched by the
+    // insert itself, so its codes must carry through the commit).
+    std::vector<uint8_t> expect;
+    {
+        auto ro = IVFTreeIndex::open(fx.path.c_str(), 0, 0, 0, false);
+        ASSERT_NE(ro, nullptr);
+        ASSERT_TRUE(ro->has_plane());
+        ASSERT_EQ(ro->plane()->meta().encoding, PlaneEncoding::B1G);
+        const uint32_t seg = ro->plane()->meta().rank / 4;
+        expect.resize(seg);
+        PlaneWriter pw;
+        pw.adopt(*ro->plane());
+        std::vector<float> pr(ro->plane()->meta().rank);
+        pw.project(fx.row(0), pr.data());
+        pw.encode_nibs(pr.data(), expect.data());
+    }
+
+    ASSERT_EQ(sextant_insert_batch(fx.idx, extra.data(), kNewN, fx.err,
+                                   sizeof(fx.err)), 0) << fx.err;
+
+    // Reopen: the plane must now be v2 (per-leaf) and row 0's codes
+    // must be the verbatim carry, not zeros / re-encoded noise.
+    auto ro = IVFTreeIndex::open(fx.path.c_str(), 0, 0, 0, false);
+    ASSERT_NE(ro, nullptr);
+    ASSERT_TRUE(ro->has_plane());
+    EXPECT_TRUE(ro->plane()->v2_layout())
+        << "plane not migrated to per-leaf layout at mutation commit";
+    uint32_t slot = 0;
+    const int64_t leaf = ro->debug_find_row(0, &slot);
+    ASSERT_GE(leaf, 0);
+    const uint32_t seg = ro->plane()->meta().rank / 4;
+    std::vector<uint8_t> got(seg);
+    ASSERT_TRUE(ro->debug_leaf_plane_row(static_cast<uint32_t>(leaf), slot,
+                                         got.data()))
+        << "leaf lost its plane rows at commit";
+    EXPECT_EQ(0, std::memcmp(expect.data(), got.data(), seg))
+        << "plane sign codes not carried verbatim (zero-filled or "
+           "re-encoded from decoded vectors)";
+}
+
+TEST(CApiMutation, PlaneRecallHoldsAfterSkewedInsert) {
+    TreeFixture fx("local_scalar", 500);
+    constexpr uint32_t kNewN = 600;  // 30% skew: a far-away new cluster
+    auto extra = make_corpus(kNewN, 123, fx.centers);
+    for (uint32_t i = 0; i < kNewN; ++i)
+        for (uint32_t d = 0; d < kDim; ++d)
+            extra[static_cast<size_t>(i) * kDim + d] *= 6.0f;
+    fx.data.insert(fx.data.end(), extra.begin(), extra.end());
+
+    // Base queries + brute-force top-10 GT (base universe only).
+    constexpr uint32_t kQ = 50;
+    std::vector<std::vector<float>> queries;
+    std::vector<std::array<uint64_t, 10>> gt;
+    for (uint32_t qi = 0; qi < kQ; ++qi) {
+        const uint64_t r = (qi * 397) % kBaseN;
+        queries.emplace_back(fx.row(r), fx.row(r) + kDim);
+        std::vector<std::pair<float, uint64_t>> dd;
+        dd.reserve(kBaseN);
+        for (uint64_t i = 0; i < kBaseN; ++i) {
+            float d = 0;
+            for (uint32_t k = 0; k < kDim; ++k) {
+                const float diff = fx.data[i * kDim + k] - fx.row(r)[k];
+                d += diff * diff;
+            }
+            dd.emplace_back(d, i);
+        }
+        std::nth_element(dd.begin(), dd.begin() + 9, dd.end());
+        std::array<uint64_t, 10> top{};
+        for (int j = 0; j < 10; ++j) top[j] = dd[j].second;
+        std::sort(top.begin(), top.end());
+        gt.push_back(top);
+    }
+
+    const double r_static = base_recall_at10(fx, queries, gt, 0.5f);
+    EXPECT_GT(r_static, 0.3) << "static plane routing sanity";
+
+    ASSERT_EQ(sextant_insert_batch(fx.idx, extra.data(), kNewN, fx.err,
+                                   sizeof(fx.err)), 0) << fx.err;
+    const double r_mut = base_recall_at10(fx, queries, gt, 0.5f);
+    EXPECT_GE(r_mut, r_static - 0.05)
+        << "stage-1 plane ranking degraded after skewed insert (static "
+        "recall was " << r_static << ", mutated " << r_mut << ")";
 }

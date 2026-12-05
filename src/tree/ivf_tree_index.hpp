@@ -707,6 +707,21 @@ public:
     uint32_t debug_route(const float* query) const {
         return route_to_leaf_id_(query);
     }
+    /// INTERNAL (mutation): per-leaf source pointer for VERBATIM plane-row
+    /// carry. The leaf extent's plane region when it carries rows
+    /// (post-commit v2 layout), else the v1 blob region (leaf extents
+    /// don't carry plane rows before the first mutation commit). Byte
+    /// length of the leaf's plane region via `bytes_out`. Returns nullptr
+    /// when the leaf has no plane rows anywhere.
+    const uint8_t* plane_rows_src_(uint32_t leaf_id,
+                                   const std::vector<uint8_t>& leaf_buf,
+                                   uint64_t* bytes_out);
+    /// Parses + binds the v1 plane blob extent once (for plane_rows_src_
+    /// on pre-mutation trees). No-op for v2 trees / plane-less trees.
+    void ensure_blob_plane_();
+    /// One-time v1(blob) -> v2(per-leaf) routing-plane migration at the
+    /// first commit after a leaf-rewriting mutation (see definition).
+    void migrate_plane_v2_(PageAllocator& alloc);
     // --- END INTERNAL ---
 
     // --- INTERNAL (build-time plane tail only; not public API) ---
@@ -852,6 +867,13 @@ private:
     /// insert/split plane-row encoding. Throws for non-b1g planes.
     void ensure_plane_writer_();
     std::unique_ptr<PlaneWriter> plane_writer_;
+    /// Parsed + bound v1 plane blob (pre-mutation trees; see
+    /// plane_rows_src_). Null when the tree has no blob extent. The
+    /// extent bytes are COPIED into owned storage (a pinned pooled Buf
+    /// must not be held across a commit — reload_after_commit_ rebuilds
+    /// the buffer pool and would leave the Buf's control dangling).
+    std::unique_ptr<PlaneIndex> blob_plane_;
+    std::vector<uint8_t> blob_plane_bytes_;  // owned extent copy
     // --- END INTERNAL mutation helpers ---
 
     /// Base pointer of the internal-node extent starting at `page`
