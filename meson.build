@@ -267,6 +267,7 @@ engine_sources = [
     'src/tree/scan_pool.cpp',
     'src/tree/ivf_tree_search.cpp',
     'src/tree/ivf_tree_plane.cpp',
+    'src/tree/ivf_tree_mutate.cpp',
     'src/tree/leaf_extent_cache.cpp',
     'src/tree/batch_scheduler.cpp',
     'src/tree/coders/coder_factory.cpp',

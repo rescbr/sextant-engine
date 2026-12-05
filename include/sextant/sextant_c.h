@@ -348,6 +348,38 @@ int sextant_fetch_vector(const void* index, const void* leaf_ptr,
 /// before the logical count was persisted.
 uint64_t sextant_index_count(const void* index);
 
+// --- Index mutation (single-writer) -----------------------------------------
+
+/// Open a tree WRITABLE for mutation (sextant_insert_batch /
+/// sextant_delete_batch / sextant_vacuum). Same as sextant_open_index but
+/// the file is opened O_RDWR; never search on a handle that a mutation is
+/// running against, and let a mutation fully return before the next
+/// search or mutation (the engine rebuilds its routing state at each
+/// mutation commit). Single-writer: one mutation at a time per index.
+/// NULL on failure.
+void* sextant_open_index_rw(const char* path, char* err, size_t err_len);
+
+/// Insert n vectors (row-major, dim from the index) into a WRITABLE
+/// index handle (sextant_open_index_rw). Row ids are assigned sequentially
+/// from the current logical count. Leaves that exceed 2×leaf_capacity
+/// grow via splits. Filter columns and payloads are not supported on the
+/// append path (error). Returns 0 on success, negative on failure.
+/// On success sextant_index_count reflects the new total.
+int sextant_insert_batch(void* index, const float* vectors, uint32_t n,
+                         char* err, size_t err_len);
+
+/// Delete the given row ids from a WRITABLE index handle. Not-found row
+/// ids are skipped (reported via spdlog). Deleted rows' codes are
+/// compacted; search summaries are refreshed by sextant_vacuum. Returns
+/// 0 on success, negative on failure.
+int sextant_delete_batch(void* index, const uint64_t* row_ids, uint32_t n,
+                         char* err, size_t err_len);
+
+/// Repair stale filter summaries left by deletions on a WRITABLE index
+/// handle. Never refits quantizer state (codes are carried bit-exact).
+/// Returns 0 on success, negative on failure.
+int sextant_vacuum(void* index, char* err, size_t err_len);
+
 // --- Scan worker pool -------------------------------------------------------
 
 /// Resize the process-wide scan pool (shared by within-query parallel

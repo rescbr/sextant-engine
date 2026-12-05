@@ -119,6 +119,19 @@ public:
     void encode_member(uint32_t leaf_id, uint32_t slot, const float* vec,
                        float* proj_out = nullptr);
 
+    /// Mutation path (b1g only, after adopt()): encode one ALREADY-
+    /// PROJECTED row (project()) into slot `slot` of a RAW per-leaf
+    /// blocks buffer (ceil((slot+1)/32) * block_bytes() bytes, zero-
+    /// initialized for new blocks). OR semantics per lane: existing
+    /// rows in other lanes are untouched; zero tail lanes are replaced
+    /// exactly. This is the insert/split append path — the plane HEADER
+    /// (basis, mean, scales) is never touched.
+    void encode_row_raw(uint8_t* blocks, uint32_t slot, const float* pr);
+
+    /// Bytes per FastScan block in the per-leaf blocks region (b1g:
+    /// rank/4 * 16).
+    uint32_t block_bytes() const { return block_bytes_; }
+
     /// Finalizes padded blocks, computes alpha if flagged, and serializes
     /// the blob. `leaf_counts` is the per-leaf stored-member count (leaf
     /// table order). The plane covers exactly ceil(count/32)*32 lanes per

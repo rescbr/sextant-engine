@@ -123,6 +123,12 @@ spike_dispersion = executable('spike_dispersion',
     dependencies: sextant_dep,
 )
 
+dbg_plane_row = executable('dbg_plane_row',
+    'dbg_plane_row.cpp',
+    include_directories: [engine_inc, src_inc, third_party_inc],
+    dependencies: sextant_dep,
+)
+
 plane_selftest = executable('plane_selftest',
     'plane_selftest.cpp',
     include_directories: [engine_inc, src_inc, third_party_inc],

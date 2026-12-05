@@ -570,6 +570,34 @@ void LocalScalarCoder::encode_group(const GroupEncodeInput& in,
                 st.data(), dim * sizeof(float16_t));
 }
 
+void LocalScalarCoder::compact(const uint8_t* leaf_in, const uint32_t* keep_idx,
+                               uint32_t keep_count, uint8_t* leaf_out) {
+    // Flat nibble layout: a code row is a plain gather; the leaf's FROZEN
+    // per-leaf rulers (levels region) are copied verbatim — compaction
+    // never refits (gate 0b bit-exactness: cmp-identical codes).
+    const auto* olh = reinterpret_cast<const TreeLeafHeader*>(leaf_in);
+    const uint16_t dim = params_.dim;
+    const uint32_t cs = code_size();
+    const uint32_t summary_size = olh->summary_size;
+    const uint64_t codes_off = lsc_codes_offset(summary_size, dim);
+    std::memcpy(leaf_out + lsc_levels_offset(summary_size),
+                leaf_in + lsc_levels_offset(summary_size),
+                codes_off - lsc_levels_offset(summary_size));
+    uint8_t* ncb = leaf_out + codes_off;
+    const uint8_t* ocb = leaf_in + codes_off;
+    for (uint32_t i = 0; i < keep_count; ++i)
+        std::memcpy(ncb + static_cast<uint64_t>(i) * cs,
+                    ocb + static_cast<uint64_t>(keep_idx[i]) * cs, cs);
+    if (params_.has_ip_bias) {
+        float16_t* nbias = reinterpret_cast<float16_t*>(
+            ncb + static_cast<uint64_t>(keep_count) * cs);
+        const float16_t* obias = reinterpret_cast<const float16_t*>(
+            ocb + static_cast<uint64_t>(olh->count) * cs);
+        for (uint32_t i = 0; i < keep_count; ++i)
+            nbias[i] = obias[keep_idx[i]];
+    }
+}
+
 void LocalScalarCoder::append_encode(const AppendInput& in) {
     const auto* olh = reinterpret_cast<const TreeLeafHeader*>(in.old_leaf);
     const uint16_t dim = params_.dim;

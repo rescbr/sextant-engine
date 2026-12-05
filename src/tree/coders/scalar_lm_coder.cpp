@@ -548,6 +548,28 @@ void ScalarLmCoder::encode_group(const GroupEncodeInput& in,
                 in.row_ids, static_cast<size_t>(in.count) * sizeof(RowId));
 }
 
+void ScalarLmCoder::compact(const uint8_t* leaf_in, const uint32_t* keep_idx,
+                            uint32_t keep_count, uint8_t* leaf_out) {
+    // Flat packed-nibble layout: a code row is a plain gather; the frozen
+    // global quantizer state is untouched (gate 0b bit-exactness).
+    const auto* olh = reinterpret_cast<const TreeLeafHeader*>(leaf_in);
+    const uint32_t cs = quantizer_->code_size();
+    const uint32_t summary_size = olh->summary_size;
+    uint8_t* ncb = leaf_out + leaf_codes_offset(summary_size);
+    const uint8_t* ocb = leaf_in + leaf_codes_offset(summary_size);
+    for (uint32_t i = 0; i < keep_count; ++i)
+        std::memcpy(ncb + static_cast<uint64_t>(i) * cs,
+                    ocb + static_cast<uint64_t>(keep_idx[i]) * cs, cs);
+    if (params_.has_ip_bias) {
+        float16_t* nbias = reinterpret_cast<float16_t*>(
+            ncb + static_cast<uint64_t>(keep_count) * cs);
+        const float16_t* obias = reinterpret_cast<const float16_t*>(
+            ocb + static_cast<uint64_t>(olh->count) * cs);
+        for (uint32_t i = 0; i < keep_count; ++i)
+            nbias[i] = obias[keep_idx[i]];
+    }
+}
+
 void ScalarLmCoder::append_encode(const AppendInput& in) {
     const auto* olh = reinterpret_cast<const TreeLeafHeader*>(in.old_leaf);
     const uint32_t cs = quantizer_->code_size();

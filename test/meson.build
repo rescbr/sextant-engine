@@ -85,5 +85,15 @@ test('test_capi', test_capi_exe,
      env: ['SEXTANT_TEST_DATA=' + meson.current_source_dir() / 'data',
            'SEXTANT_DATASETS=' + meson.current_source_dir() / '../datasets'])
 
+# test_capi_mutation links the C ABI shim (mutation surface).
+test_capi_mut_exe = executable('test_capi_mutation', 'test_capi_mutation.cpp',
+    dependencies: [sextant_c_dep, sextant_sources_dep, gtest_dep, gtest_main_dep],
+    include_directories: [test_inc, sources_inc],
+    cpp_args: ['-DSEXTANT_SOURCE_DIR="' + meson.source_root() + '"'],
+)
+test('test_capi_mutation', test_capi_mut_exe, timeout: 300,
+     env: ['SEXTANT_TEST_DATA=' + meson.current_source_dir() / 'data',
+           'SEXTANT_DATASETS=' + meson.current_source_dir() / '../datasets'])
+
 # Install test data files (SIFTsmall etc.) so tests find them at runtime.
 install_data('data/siftsmall_base.fbin', install_dir: 'sextant-test')
