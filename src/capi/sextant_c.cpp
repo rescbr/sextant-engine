@@ -402,6 +402,169 @@ int sextant_insert_batch(void* index, const float* vectors, uint32_t n,
     }
 }
 
+// Convert one batch's C-side filter arrays into engine ColumnData
+// (same shapes as the build's BuildConfig.filter_cols; per-row set
+// offsets, raw concatenated element bytes). Mirrors the per-row
+// conversions in sextant_build_push_validity.
+static std::vector<sextant::ColumnData> make_filter_cols(
+    const sextant::Schema& schema, uint32_t n_rows,
+    const void* const* filter_values, const uint8_t* const* filter_nulls,
+    const char* who, char* err, size_t err_len) {
+    using sextant::ColumnData;
+    using sextant::ColumnType;
+    std::vector<ColumnData> cols(schema.columns.size());
+    for (uint32_t c = 0; c < schema.columns.size(); ++c) {
+        const auto& col = schema.columns[c];
+        const void* fv = filter_values ? filter_values[c] : nullptr;
+        const uint8_t* fn = filter_nulls ? filter_nulls[c] : nullptr;
+        auto& cd = cols[c];
+        cd.type = col.type;
+        if (col.nullable && fn) {
+            cd.null_mask.assign(fn, fn + n_rows);
+            for (uint32_t r = 0; r < n_rows; ++r) {
+                if (cd.null_mask[r] && fv == nullptr) break;
+            }
+        }
+        switch (col.type) {
+            case ColumnType::Int32:
+            case ColumnType::Int64:
+            case ColumnType::Float:
+            case ColumnType::Bool: {
+                const uint8_t w = sextant::column_type_width(col.type);
+                cd.fixed_data.resize(static_cast<size_t>(n_rows) * w);
+                for (uint32_t r = 0; r < n_rows; ++r) {
+                    uint8_t* dst =
+                        cd.fixed_data.data() + static_cast<size_t>(r) * w;
+                    if (fn && fn[r]) std::memset(dst, 0, w);
+                    else if (fv)
+                        std::memcpy(dst,
+                                    static_cast<const uint8_t*>(fv) +
+                                        static_cast<size_t>(r) * w, w);
+                    else
+                        std::memset(dst, 0, w);
+                }
+                break;
+            }
+            case ColumnType::String: {
+                const auto* sv =
+                    static_cast<const sextant_str_values*>(fv);
+                uint32_t acc = 0;
+                for (uint32_t r = 0; r < n_rows; ++r) {
+                    const char* data = nullptr;
+                    uint32_t len = 0;
+                    if (!(fn && fn[r]) && sv && sv->data && sv->lengths) {
+                        data = sv->data[r];
+                        len = sv->lengths[r];
+                    }
+                    if (len > 65535) {
+                        set_err(err, err_len, (std::string(who) +
+                            ": string length exceeds 65535").c_str());
+                        return {};
+                    }
+                    cd.str_offsets.push_back(acc);
+                    cd.str_lengths.push_back(
+                        static_cast<uint16_t>(len));
+                    if (len) cd.str_data.insert(cd.str_data.end(),
+                                                data, data + len);
+                    acc += len;
+                }
+                break;
+            }
+            case ColumnType::Set: {
+                const auto* sv =
+                    static_cast<const sextant_set_values*>(fv);
+                for (uint32_t r = 0; r < n_rows; ++r) {
+                    uint32_t begin = 0, end = 0;
+                    if (!(fn && fn[r]) && sv) {
+                        if (sv->offsets) {
+                            begin = sv->offsets[r];
+                            end = sv->offsets[r + 1];
+                        } else if (sv->counts) {
+                            for (uint32_t i = 0; i < r; ++i)
+                                end += sv->counts[i];
+                            begin = end - sv->counts[r];
+                        }
+                        if (sv->counts &&
+                            uint32_t(sv->counts[r]) != end - begin) {
+                            set_err(err, err_len, (std::string(who) +
+                                ": set count mismatches offset run").c_str());
+                            return {};
+                        }
+                    }
+                    const uint32_t count = end - begin;
+                    if (count > 255) {
+                        set_err(err, err_len, (std::string(who) +
+                            ": set element count exceeds 255").c_str());
+                        return {};
+                    }
+                    cd.set_counts.push_back(
+                        static_cast<uint8_t>(count));
+                    cd.set_offsets.push_back(
+                        static_cast<uint32_t>(cd.set_elem_lengths.size()));
+                    for (uint32_t e = begin; e < end; ++e) {
+                        const uint32_t elen = sv->elem_lengths[e];
+                        if (elen > 65535) {
+                            set_err(err, err_len, (std::string(who) +
+                                ": set element length exceeds 65535").c_str());
+                            return {};
+                        }
+                        cd.set_elem_lengths.push_back(
+                            static_cast<uint16_t>(elen));
+                        cd.set_elem_data.insert(
+                            cd.set_elem_data.end(),
+                            sv->elem_data[e], sv->elem_data[e] + elen);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return cols;
+}
+
+int sextant_insert_batch_filtered(void* index, const float* vectors,
+                                  uint32_t n,
+                                  const void* const* filter_values,
+                                  const uint8_t* const* filter_nulls,
+                                  char* err, size_t err_len) {
+    auto* idx = reinterpret_cast<sextant::tree::IVFTreeIndex*>(index);
+    if (!idx || !vectors || n == 0) {
+        set_err(err, err_len,
+                "sextant_insert_batch_filtered: null index/vectors or n=0");
+        return -1;
+    }
+    try {
+        const auto& schema = idx->filter_schema();
+        if (schema.columns.empty()) {
+            set_err(err, err_len,
+                "sextant_insert_batch_filtered: index has no filter "
+                "columns; use sextant_insert_batch");
+            return -1;
+        }
+        auto cols = make_filter_cols(schema, n, filter_values, filter_nulls,
+                                     "sextant_insert_batch_filtered",
+                                     err, err_len);
+        // make_filter_cols signals conversion errors with an empty vector
+        // (err is already set in that path).
+        if (cols.empty()) return -1;
+        const uint64_t base = idx->n_vectors();
+        std::vector<sextant::tree::IVFTreeIndex::InsertPoint> points;
+        points.reserve(n);
+        for (uint32_t i = 0; i < n; ++i)
+            points.push_back({vectors + static_cast<size_t>(i) * idx->dim(),
+                              static_cast<sextant::RowId>(base + i)});
+        idx->insert_batch(points, cols);
+        return 0;
+    } catch (const std::exception& e) {
+        set_err(err, err_len, e.what());
+        return -2;
+    } catch (...) {
+        set_err(err, err_len,
+                "sextant_insert_batch_filtered: unknown exception");
+        return -3;
+    }
+}
+
 int sextant_delete_batch(void* index, const uint64_t* row_ids, uint32_t n,
                          char* err, size_t err_len) {
     auto* idx = reinterpret_cast<sextant::tree::IVFTreeIndex*>(index);

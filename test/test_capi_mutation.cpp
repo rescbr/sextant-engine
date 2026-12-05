@@ -436,3 +436,339 @@ TEST(CApiMutation, PlaneRecallHoldsAfterSkewedInsert) {
         << "stage-1 plane ranking degraded after skewed insert (static "
         "recall was " << r_static << ", mutated " << r_mut << ")";
 }
+
+// ---------------------------------------------------------------------------
+// Filtered insert: filter-column values append through mutation, summaries
+// are recomputed exactly (zero false negatives on the swept path), the
+// cardinality machinery does not under-propose, and deletes compact the
+// appended filter rows. Values for inserted rows are deliberately OUT OF
+// RANGE of the static tree's per-leaf summaries (new categories, new tags,
+// years outside the build-time min/max) — the gate-2 filtered hard gate.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct FilteredTree {
+    static constexpr uint32_t kRows = 600;
+    static constexpr uint32_t kNewN = 200;
+    std::string path;
+    void* idx = nullptr;
+    std::vector<float> data;      // kRows + kNewN vectors
+    char err[512] = {0};
+
+    // Base-row filter values (build time).
+    std::vector<int32_t> years;
+    std::vector<uint8_t> year_nulls;
+    std::vector<std::string> cats;
+    std::vector<const char*> cat_str;
+    std::vector<uint32_t> cat_len;
+    std::vector<uint8_t> cat_nulls;
+    // Set column "tags": each base row gets {"t0","t1"}; per-element data.
+    std::vector<std::string> tag_elems;
+    std::vector<const char*> tag_ptrs;
+    std::vector<uint32_t> tag_lens;
+    std::vector<uint32_t> tag_offs;  // kRows+1
+    sextant_str_values cat_vals{};
+    sextant_set_values tag_vals{};
+
+    FilteredTree() {
+        path = (std::filesystem::temp_directory_path() /
+                "capi_mut_filtered.tree").string();
+        std::filesystem::remove(path);
+        std::mt19937 rng(11);
+        std::normal_distribution<float> noise(0.0f, 0.3f);
+        std::vector<std::vector<float>> centers(4);
+        for (auto& c : centers) {
+            c.resize(kDim);
+            for (float& v : c)
+                v = std::uniform_real_distribution<float>(-5, 5)(rng);
+        }
+        data.resize(static_cast<size_t>(kRows + kNewN) * kDim);
+        for (uint32_t i = 0; i < kRows + kNewN; ++i) {
+            const uint32_t ci = i % 4;
+            for (uint32_t d = 0; d < kDim; ++d)
+                data[static_cast<size_t>(i) * kDim + d] =
+                    centers[ci][d] + noise(rng);
+        }
+
+        // Build the static tree with 4 filter columns:
+        // year (Int32, nullable), category (String, nullable),
+        // tags (Set), flag (Bool, nullable).
+        sextant_build_opts bopts = sextant_default_build_opts();
+        bopts.quantizer = "local_scalar";
+        bopts.k_root = 4;
+        bopts.leaf_capacity = 200;
+        bopts.num_threads = 1;
+        sextant_filter_col_def cols[4] = {
+            {"year", SEXTANT_COL_INT32, 1},
+            {"category", SEXTANT_COL_STRING, 1},
+            {"tags", SEXTANT_COL_SET, 0},
+            {"flag", SEXTANT_COL_BOOL, 1},
+        };
+        void* b = sextant_build_begin(&bopts, kDim, cols, 4, 0, err,
+                                      sizeof(err));
+        EXPECT_NE(b, nullptr) << err;
+        if (!b) return;
+
+        years.resize(kRows);
+        year_nulls.assign(kRows, 0);
+        cats.resize(kRows);
+        cat_str.resize(kRows);
+        cat_len.resize(kRows);
+        cat_nulls.assign(kRows, 0);
+        std::vector<uint8_t> flags(kRows, 0);
+        std::vector<uint8_t> flag_nulls(kRows, 0);
+        tag_offs.assign(kRows + 1, 0);
+        for (uint32_t i = 0; i < kRows; ++i) {
+            years[i] = 2000 + static_cast<int32_t>(i % 50);
+            year_nulls[i] = (i % 9 == 4) ? 1 : 0;
+            cats[i] = "cat_" + std::to_string(i % 5);
+            cat_str[i] = cats[i].data();
+            cat_len[i] = static_cast<uint32_t>(cats[i].size());
+            cat_nulls[i] = (i % 13 == 7) ? 1 : 0;
+            flags[i] = i % 2;
+            flag_nulls[i] = (i % 15 == 3) ? 1 : 0;
+            tag_offs[i + 1] = tag_elems.size();
+            tag_elems.push_back("t0");   // shared element — every row matches
+            tag_elems.push_back("old_" + std::to_string(i % 3));
+        }
+        tag_ptrs.resize(tag_elems.size());
+        tag_lens.resize(tag_elems.size());
+        for (size_t e = 0; e < tag_elems.size(); ++e) {
+            tag_ptrs[e] = tag_elems[e].data();
+            tag_lens[e] = static_cast<uint32_t>(tag_elems[e].size());
+        }
+        cat_vals = {cat_str.data(), cat_len.data()};
+        tag_vals = {nullptr, tag_offs.data(), tag_ptrs.data(), tag_lens.data()};
+        std::vector<const void*> fvals = {years.data(), &cat_vals, &tag_vals,
+                                          flags.data()};
+        std::vector<const uint8_t*> fnulls = {year_nulls.data(),
+                                              cat_nulls.data(), nullptr,
+                                              flag_nulls.data()};
+        EXPECT_EQ(sextant_build_push_validity(b, data.data(), kRows,
+                                              fvals.data(), fnulls.data(),
+                                              nullptr, nullptr, err,
+                                              sizeof(err)), 0) << err;
+        EXPECT_EQ(sextant_build_finish(b, path.c_str(), err, sizeof(err)), 0)
+            << err;
+        idx = sextant_open_index_rw(path.c_str(), err, sizeof(err));
+        EXPECT_NE(idx, nullptr) << err;
+    }
+
+    ~FilteredTree() {
+        if (idx) sextant_close_index(idx);
+        std::filesystem::remove(path);
+    }
+
+    const float* row(uint64_t i) const {
+        return data.data() + static_cast<size_t>(i) * kDim;
+    }
+
+    // Filtered search: query = row `qr`'s own vector, one predicate;
+    // returns the result ids. The row's own id MUST be in the top-k
+    // (distance ~0) when the predicate matches it — a miss is a false
+    // negative on the swept path.
+    std::vector<uint64_t> self_search(uint64_t qr,
+                                      const sextant_predicate& pred,
+                                      uint32_t k = 10) {
+        sextant_search_opts sopts = sextant_default_search_opts();
+        sopts.k = k;
+        sopts.exhaustive = 1;
+        sopts.rerank = 1;
+        sopts.int8_scan = 0;
+        std::vector<uint64_t> ids(k);
+        std::vector<float> dists(k);
+        char qerr[512] = {0};
+        const int32_t n = sextant_search_filtered(
+            idx, row(qr), &sopts, &pred, 1, ids.data(), dists.data(), k,
+            qerr, sizeof(qerr));
+        EXPECT_GE(n, 0) << qerr;
+        return std::vector<uint64_t>(ids.begin(), ids.begin() + n);
+    }
+};
+
+}  // namespace
+
+TEST(CApiMutation, FilteredInsertOutOfRangeZeroFN) {
+    FilteredTree fx;
+
+    // --- Inserted rows: OUT OF RANGE of the static tree's summaries ---
+    // years 2050..2059 (above build max 2049) and 1900..1909 (below min
+    // 2000); categories "brand_new_a"/"brand_new_b" (absent at build);
+    // each row's tags include the fresh element "zz_new_tag"; flags flip
+    // to 2 (Bool never stored 2 at build).
+    const uint32_t N = FilteredTree::kNewN;
+    const uint64_t base_id = FilteredTree::kRows;
+    std::vector<int32_t> nyears(N);
+    std::vector<uint8_t> nyear_nulls(N, 0);
+    std::vector<std::string> ncats(N);
+    std::vector<const char*> ncat_str(N);
+    std::vector<uint32_t> ncat_len(N);
+    std::vector<uint8_t> ncat_nulls(N, 0);
+    std::vector<uint8_t> nflags(N, 0);
+    std::vector<uint8_t> nflag_nulls(N, 0);
+    std::vector<std::string> ntag_elems;
+    std::vector<const char*> ntag_ptrs;
+    std::vector<uint32_t> ntag_lens;
+    std::vector<uint32_t> ntag_offs(N + 1, 0);
+    for (uint32_t i = 0; i < N; ++i) {
+        nyears[i] = (i % 2 == 0) ? 2050 + static_cast<int32_t>(i % 10)
+                                 : 1900 + static_cast<int32_t>(i % 10);
+        nyear_nulls[i] = (i % 17 == 5) ? 1 : 0;  // some NULLs too
+        ncats[i] = (i % 2 == 0) ? "brand_new_a" : "brand_new_b";
+        ncat_str[i] = ncats[i].data();
+        ncat_len[i] = static_cast<uint32_t>(ncats[i].size());
+        nflags[i] = 2;
+        ntag_offs[i + 1] = 2;
+        ntag_elems.push_back("zz_new_tag");
+        ntag_elems.push_back("uniq_" + std::to_string(i));
+    }
+    for (uint32_t i = 0; i < N; ++i) ntag_offs[i + 1] += ntag_offs[i];
+    ntag_ptrs.resize(ntag_elems.size());
+    ntag_lens.resize(ntag_elems.size());
+    for (size_t e = 0; e < ntag_elems.size(); ++e) {
+        ntag_ptrs[e] = ntag_elems[e].data();
+        ntag_lens[e] = static_cast<uint32_t>(ntag_elems[e].size());
+    }
+    sextant_str_values ncat_vals{ncat_str.data(), ncat_len.data()};
+    sextant_set_values ntag_vals{nullptr, ntag_offs.data(), ntag_ptrs.data(),
+                                 ntag_lens.data()};
+    std::vector<const void*> nfvals = {nyears.data(), &ncat_vals, &ntag_vals,
+                                       nflags.data()};
+    std::vector<const uint8_t*> nfnulls = {nyear_nulls.data(),
+                                           ncat_nulls.data(), nullptr,
+                                           nflag_nulls.data()};
+    const uint32_t kNewN = N;
+    ASSERT_EQ(sextant_insert_batch_filtered(fx.idx,
+                                            fx.row(base_id), kNewN,
+                                            nfvals.data(), nfnulls.data(),
+                                            fx.err, sizeof(fx.err)), 0)
+        << fx.err;
+    EXPECT_EQ(sextant_index_count(fx.idx), base_id + kNewN);
+
+    // --- Zero false negatives: every inserted row is found by a filtered
+    // search keyed on its exact (out-of-range) filter value. ---
+    uint32_t fn = 0, checked = 0;
+    for (uint32_t i = 0; i < N; ++i) {
+        const uint64_t rid = base_id + i;
+        if (nyear_nulls[i]) continue;  // NULL rows never match EQ
+        sextant_predicate p;
+        std::memset(&p, 0, sizeof(p));
+        p.column = "year";
+        p.op = SEXTANT_PRED_EQ;
+        p.value = static_cast<double>(nyears[i]);
+        auto ids = fx.self_search(rid, p);
+        ++checked;
+        if (std::find(ids.begin(), ids.end(), rid) == ids.end()) ++fn;
+    }
+    EXPECT_EQ(fn, 0u) << fn << " of " << checked
+                      << " inserted rows not found by their own filter value";
+
+    fn = 0; checked = 0;
+    for (uint32_t i = 0; i < N; ++i) {
+        const uint64_t rid = base_id + i;
+        sextant_predicate p;
+        std::memset(&p, 0, sizeof(p));
+        p.column = "category";
+        p.op = SEXTANT_PRED_EQ;
+        p.str_value = ncats[i].c_str();
+        auto ids = fx.self_search(rid, p);
+        ++checked;
+        if (std::find(ids.begin(), ids.end(), rid) == ids.end()) ++fn;
+    }
+    EXPECT_EQ(fn, 0u) << "category-keyed misses (new categories)";
+
+    fn = 0; checked = 0;
+    for (uint32_t i = 0; i < N; ++i) {
+        const uint64_t rid = base_id + i;
+        sextant_predicate p;
+        std::memset(&p, 0, sizeof(p));
+        p.column = "tags";
+        p.op = SEXTANT_PRED_CONTAINS;
+        p.str_value = "zz_new_tag";
+        auto ids = fx.self_search(rid, p);
+        ++checked;
+        if (std::find(ids.begin(), ids.end(), rid) == ids.end()) ++fn;
+    }
+    EXPECT_EQ(fn, 0u) << "set-CONTAINS misses (new set elements)";
+
+    // Range predicate over the inserted band only (2050-2059): inserted
+    // rows above the build max must surface.
+    {
+        const uint64_t rid = base_id;  // year 2050
+        sextant_predicate p;
+        std::memset(&p, 0, sizeof(p));
+        p.column = "year";
+        p.op = SEXTANT_PRED_BETWEEN;
+        p.value = 2050.0;
+        p.value2 = 2059.0;
+        auto ids = fx.self_search(rid, p);
+        EXPECT_FALSE(ids.empty());
+        EXPECT_EQ(ids[0], rid);
+    }
+
+    // --- Delete half the inserted rows, vacuum, re-check ---
+    std::vector<uint64_t> del_ids;
+    for (uint32_t i = 0; i < N; i += 2) del_ids.push_back(base_id + i);
+    ASSERT_EQ(sextant_delete_batch(fx.idx, del_ids.data(),
+                                   static_cast<uint32_t>(del_ids.size()),
+                                   fx.err, sizeof(fx.err)), 0) << fx.err;
+    ASSERT_EQ(sextant_vacuum(fx.idx, fx.err, sizeof(fx.err)), 0) << fx.err;
+    EXPECT_EQ(sextant_index_count(fx.idx), base_id + kNewN - del_ids.size());
+
+    for (uint32_t i = 1; i < N; i += 2) {  // survivors (odd offsets)
+        const uint64_t rid = base_id + i;
+        sextant_predicate p;
+        std::memset(&p, 0, sizeof(p));
+        p.column = "category";
+        p.op = SEXTANT_PRED_EQ;
+        p.str_value = ncats[i].c_str();
+        auto ids = fx.self_search(rid, p);
+        EXPECT_NE(std::find(ids.begin(), ids.end(), rid), ids.end())
+            << "survivor " << rid << " lost after delete+vacuum";
+    }
+    for (uint64_t rid : del_ids) {  // deleted rows must not come back
+        const uint32_t i = static_cast<uint32_t>(rid - base_id);
+        sextant_predicate p;
+        std::memset(&p, 0, sizeof(p));
+        p.column = "category";
+        p.op = SEXTANT_PRED_EQ;
+        p.str_value = ncats[i].c_str();
+        auto ids = fx.self_search(rid, p);
+        EXPECT_EQ(std::find(ids.begin(), ids.end(), rid), ids.end())
+            << "deleted row " << rid << " resurrected";
+    }
+
+    // --- Persistence: reopen and re-run one out-of-range probe ---
+    sextant_close_index(fx.idx);
+    fx.idx = sextant_open_index(fx.path.c_str(), 0, 0, fx.err, sizeof(fx.err));
+    ASSERT_NE(fx.idx, nullptr) << fx.err;
+    {
+        const uint64_t rid = base_id + 1;
+        sextant_predicate p;
+        std::memset(&p, 0, sizeof(p));
+        p.column = "year";
+        p.op = SEXTANT_PRED_EQ;
+        p.value = static_cast<double>(nyears[1]);
+        auto ids = fx.self_search(rid, p);
+        EXPECT_NE(std::find(ids.begin(), ids.end(), rid), ids.end())
+            << "inserted out-of-range row not persisted";
+    }
+}
+
+TEST(CApiMutation, FilteredInsertRejectsPlainInsertOnFilterTree) {
+    FilteredTree fx;
+    // Plain insert on a filter tree must fail loudly (row ids would
+    // otherwise carry no filter values and desync the summaries).
+    const float one[kDim] = {0};
+    EXPECT_LT(sextant_insert_batch(fx.idx, one, 1, fx.err, sizeof(fx.err)), 0);
+    // A NULL filter_values entry is legal: the engine fills that column
+    // with type defaults (0 / "" / empty set) for every row.
+    std::vector<const void*> fvals(4, nullptr);
+    EXPECT_EQ(sextant_insert_batch_filtered(fx.idx, fx.row(0), 4,
+                                            fvals.data(), nullptr,
+                                            fx.err, sizeof(fx.err)), 0)
+        << fx.err;
+    EXPECT_EQ(sextant_index_count(fx.idx),
+              static_cast<uint64_t>(FilteredTree::kRows + 4));
+}

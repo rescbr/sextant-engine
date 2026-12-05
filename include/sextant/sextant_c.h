@@ -384,6 +384,27 @@ void* sextant_open_index_rw(const char* path, char* err, size_t err_len);
 int sextant_insert_batch(void* index, const float* vectors, uint32_t n,
                          char* err, size_t err_len);
 
+/// Insert n vectors WITH filter-column values into a WRITABLE index
+/// handle. Filter-value conventions mirror sextant_build_push_validity():
+/// `filter_values[c]` is one array per schema filter column (in
+/// sextant_index_filter_col order) — typed fixed-width arrays
+/// (int32_t*/int64_t*/float*/uint8_t* for Bool) for fixed columns, a
+/// sextant_str_values* for String, a sextant_set_values* for Set. Each
+/// array holds exactly n rows, aligned with `vectors`.
+/// `filter_nulls[c]` is an optional per-row validity array for nullable
+/// columns (1 = NULL; NULL pointer = no NULLs). NULL for non-nullable
+/// columns is ignored. Row ids are assigned sequentially from the current
+/// logical count. Per-leaf filter summaries are recomputed exactly at
+/// insert time (no under-proposal window) and the global cardinality
+/// table is updated. Indexes WITHOUT filter columns reject filter_values
+/// (use sextant_insert_batch); indexes WITH filter columns require it.
+/// Returns 0 on success, negative on failure.
+int sextant_insert_batch_filtered(void* index, const float* vectors,
+                                  uint32_t n,
+                                  const void* const* filter_values,
+                                  const uint8_t* const* filter_nulls,
+                                  char* err, size_t err_len);
+
 /// Delete the given row ids from a WRITABLE index handle. Not-found row
 /// ids are skipped (reported via spdlog). Deleted rows' codes are
 /// compacted; search summaries are refreshed by sextant_vacuum. Returns
