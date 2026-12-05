@@ -1,12 +1,20 @@
 # Mutation gates results — insert / delete / vacuum / split over the C ABI
 
 > 2026-12-04. Branch `mutation-capi` (worktree `sextant-engine-mut`).
+> **2026-12-05 re-run** on merged main after the search fixes (commit
+> `9c0a04a`: per-leaf ScanSetup rebinding at rerank + row-addressed
+> fetch): the gate-2 drift curve reproduces identically (real drift, not
+> the rerank bug); the gate-0b numbers below are the RE-RUN values — the
+> 2026-12-04 gate-0b cells (static 0.478, splits 0.42, rebuild 0.093)
+> were measured through the corrupted multi-leaf rerank path on the
+> local_scalar tree and are superseded.
 > Harness: `sextant-python/scripts/mutation_gates.py` (driven through the
 > Python client, single-query search protocol, deterministic).
 > Data: `/mnt/sextant/culturax1m/mixed/` (T2 = 1.25M×768 CulturaX mixed,
 > scalar_shape, 353 leaves, plane b1g rank 128); work copies under
-> `/mnt/sextant/culturax1m/mutation/`. Timing/QPS cells deferred
-> (concurrent build on this machine).
+> `/mnt/sextant/culturax1m/mutation/` (original) and
+> `/mnt/sextant/culturax1m/mutation-rerun/` (re-run). Timing/QPS cells
+> deferred (concurrent build on this machine).
 
 ## What was measured
 
@@ -59,16 +67,18 @@ Row-level error (hard-gate cells, all PASS):
 
 | step                | recall@10 (vs fp32-exact gt100) |
 |---------------------|---------------------------------|
-| static              | 0.478                           |
-| +5k (splits fire)   | 0.421                           |
-| +10k                | 0.427                           |
-| delete 5k + vacuum  | 0.419                           |
-| rebuild-from-corpus | 0.093 (unexplained — see below) |
+| static              | 0.923                           |
+| +5k (splits fire)   | 0.782                           |
+| +10k                | 0.786                           |
+| delete 5k + vacuum  | 0.806                           |
+| rebuild-from-corpus | 0.903                           |
 
 Strict top-10 vs the brute-force fp32 top-100 on a 100k×768
-`local_scalar` tree; ~0.48 static is the python-default build's shortlist
-quality at f=0.2 (the C++ unit suite separately proves exact
-self-retrieval after forced splits on 16-dim data).
+`local_scalar` tree; static 0.923 is the shortlist quality at f=0.2
+with correct rerank (the C++ unit suite separately proves exact
+self-retrieval after forced splits on 16-dim data). The
+rebuild-from-corpus step recovers to ~0.90 of static — mutation drift
+is (mostly) reversible by rebuilding from the survivors.
 
 ## Findings
 
@@ -101,11 +111,10 @@ self-retrieval after forced splits on 16-dim data).
    slots), replacing the earlier verbatim-carry (tombstone) variant —
    measured identical recall, kept because it keeps the slot↔member
    alignment the sweep assumes.
-5. **`rebuild_from_corpus = 0.093` is unexplained** and needs a rerun
-   (suspect: measurement raced the rebuild handle swap, or the
-   rebuilt-tree row-id order differs from the GT's; not a mutation-path
-   failure — the same step passes in `tests/test_mutation.py` at unit
-   scale).
+5. **`rebuild_from_corpus = 0.093` was the rerank bug, not a race** —
+   the 2026-12-05 re-run (post `9c0a04a`) reads 0.903; the local_scalar
+   tree's multi-leaf rerank was computing distances against the wrong
+   leaf's rulers. Same root cause as the old low gate-0b static.
 6. **Vacuum-only commits are recall-neutral** (0.886 → 0.886): the
    commit path itself (leaf-table + superblock rewrite, manifest
    n_vectors update) is sound; PCA blob / plane extent / codebook bytes
