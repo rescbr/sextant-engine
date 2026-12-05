@@ -35,6 +35,13 @@ no neighbor-discriminating information (removing it preserves 100%
 of neighbors). The remaining 43% of variance is an isotropic noise
 floor spread across 767 dimensions.
 
+**Scope note (2026-12-04):** "PC0 has no neighbour information" is a
+claim about the *grid* — do not whiten/rotate before scalar quantisation
+(D.2) — not about *routing*. For routing, PC0 is exactly where the
+variance is: the exact top-32 PCA basis (which keeps PC0) buys +3.4 /
++1.3 pp shortlist recall over the old sketch on cohere10m
+(`quantization-base.md` D.10). Do not cite this section against routing.
+
 ### Impact on PQ4 recall — corrected
 
 | Dataset | PQ4 m=96 | PQ4 m=192 | QPS (m=96) | B/vec |
