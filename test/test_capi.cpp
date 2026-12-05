@@ -45,7 +45,13 @@ struct Corpus {
         }
         data.resize(static_cast<size_t>(kN) * kDim);
         for (uint32_t i = 0; i < kN; ++i) {
-            const uint32_t ci = i % kClusters;
+            // (i / 10) % kClusters, not i % kClusters: rows 0..9 of every
+            // block share a cluster, so each category / year-style subset
+            // spans ALL clusters. With i % kClusters a category lived in
+            // exactly 2 clusters and the filtered decoded-ranking parity
+            // below was ranking noise between distant clusters (overlap
+            // flipped 3..10 with any clustering change).
+            const uint32_t ci = (i / 10) % kClusters;
             for (uint32_t d = 0; d < kDim; ++d)
                 data[static_cast<size_t>(i) * kDim + d] =
                     centers[ci][d] + noise(rng);
@@ -1976,7 +1982,13 @@ TEST_F(CApiTest, MultiChunkSpillVectorPasses) {
         std::mt19937 rng(5150);
         std::normal_distribution<float> noise(0.0f, 0.5f);
         for (uint32_t i = 0; i < kBigN; ++i) {
-            const uint32_t ci = i % kClusters;
+            // (i / 10) % kClusters, not i % kClusters: rows 0..9 of every
+            // block share a cluster, so each category / year-style subset
+            // spans ALL clusters. With i % kClusters a category lived in
+            // exactly 2 clusters and the filtered decoded-ranking parity
+            // below was ranking noise between distant clusters (overlap
+            // flipped 3..10 with any clustering change).
+            const uint32_t ci = (i / 10) % kClusters;
             for (uint32_t d = 0; d < kDim; ++d)
                 data[static_cast<size_t>(i) * kDim + d] =
                     corpus.centers[ci][d] + noise(rng);
