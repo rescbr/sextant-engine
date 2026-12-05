@@ -141,8 +141,20 @@ uint64_t LocalPqCoder::flush_leaf(const LeafFlushInput& in,
             for (uint16_t d = 0; d < dim; ++d)
                 residuals[static_cast<size_t>(i) * dim + d] =
                     f32vecs[static_cast<size_t>(i) * dim + d] - cent[d];
-        if (!in.anchor_leaf)
+        if (!in.anchor_leaf) {
+            // Never refit on reconstructions (quantization-base P2): the
+            // codebook must not be trained on a reconstruction-input build.
+            // Throw loudly rather than silently compound the parent's
+            // quantization error (gate 0b generation decay).
+            if (in.from_reconstructions) {
+                throw std::runtime_error(
+                    "never refit on reconstructions: leaf codebook would "
+                    "be trained on a tree's decoded vectors (no "
+                    "--anchor-quantizers match for this leaf). Rebuild "
+                    "from originals or widen the anchor match radius");
+            }
             local_q.train(residuals.data(), in.count);
+        }
         for (uint32_t i = 0; i < in.count; ++i)
             local_q.encode(residuals.data() + static_cast<size_t>(i) * dim,
                            codes.data() + static_cast<size_t>(i) * cs);

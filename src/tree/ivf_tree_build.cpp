@@ -783,6 +783,26 @@ void train_quantizer_and_pca(TreeBuildContext& ctx) {
                      "(bins={}), not from the sample",
                      ctx.coder->family_name(), ctx.cfg.fit_histogram->bins);
     } else {
+        // Engine-side rule enforcement (quantization-base P2): rulers are
+        // fitted from ORIGINAL rows only. A reconstruction-input build
+        // (--input-tree) with a GLOBAL family must carry the grid
+        // (--anchor-quantizers) or fit from a histogram of originals
+        // (--fit-from-histogram); fitting global state on reconstructions
+        // is the measured generation-decay failure (gate 0b: L2^2 0.0053
+        // -> 0.0625, recall -3.3 pp / 9 gens). Local families have no
+        // global state; their per-leaf fit is guarded at flush.
+        if (ctx.cfg.training_input_is_reconstructions &&
+            (ctx.coder->family() == CoderFamily::GlobalPq ||
+             ctx.coder->family() == CoderFamily::ScalarLm)) {
+            throw Error(ErrorCode::InvalidParam,
+                        "never refit on reconstructions: this build's input "
+                        "is a tree's decoded vectors, so fitting the "
+                        "quantizer on it would compound quantization error "
+                        "every generation. Carry the grid from the previous "
+                        "generation (--anchor-quantizers) or fit from a "
+                        "marginal histogram of the ORIGINALS "
+                        "(--fit-from-histogram)");
+        }
         ctx.coder->train(sample.data(), train_n);
     }
 
@@ -2005,6 +2025,11 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
         fin.codes = buf.codes.data();
         fin.ip_biases = ctx.has_ip_bias ? buf.ip_biases.data() : nullptr;
         fin.summary_size = summary_size;
+        // Rule enforcement: per-leaf state must be carried (anchor) when
+        // the build input is reconstructions — the coders hard-fail on
+        // fin.from_reconstructions && !fin.anchor_leaf.
+        fin.from_reconstructions =
+            ctx.cfg.training_input_is_reconstructions;
         // Gate-0b per-leaf anchoring (local families): nearest previous leaf
         // in raw space, accepted when within anchor_max_rel_dist of the old
         // centroid's distance from the previous corpus mean.

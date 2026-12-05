@@ -309,6 +309,13 @@ public:
         // on `fp16_vecs`. Rows are encoded against the anchored grid. null =
         // fit normally. The matched old leaf must be the same family.
         const uint8_t* anchor_leaf = nullptr;
+        /// Set by the build when its input is a tree's reconstructions
+        /// (BuildConfig::training_input_is_reconstructions). Coders that
+        /// FIT per-leaf state from `fp16_vecs` hard-fail when this is set
+        /// and `anchor_leaf` is null — fitting a ruler on reconstructions
+        /// is the rule the engine must make impossible to violate
+        /// silently (quantization-base P2 / gate 0b generation decay).
+        bool from_reconstructions = false;
     };
     /// Write this coder's leaf regions (per-leaf state + codes + ip biases)
     /// into `leaf_out` (header + summary + payload header fields are already

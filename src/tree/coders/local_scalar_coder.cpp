@@ -203,6 +203,18 @@ uint64_t LocalScalarCoder::flush_leaf(const LeafFlushInput& in,
                         static_cast<uint64_t>(dim) * sizeof(float16_t),
                     dim * sizeof(float16_t));
     } else {
+        // Never refit on reconstructions (quantization-base P2): fitting
+        // this ruler on a reconstruction-input build would compound the
+        // parent's quantization error (gate 0b generation decay). The
+        // build must anchor every leaf (--anchor-quantizers) or feed
+        // originals.
+        if (in.from_reconstructions) {
+            throw std::runtime_error(
+                "never refit on reconstructions: leaf ruler would be "
+                "fitted on a tree's decoded vectors (no --anchor-quantizers "
+                "match for this leaf). Rebuild from originals or widen the "
+                "anchor match radius");
+        }
         std::vector<float> f32vecs(static_cast<size_t>(in.count) * dim);
         for (size_t i = 0; i < f32vecs.size(); ++i)
             f32vecs[i] = static_cast<float>(in.fp16_vecs[i]);

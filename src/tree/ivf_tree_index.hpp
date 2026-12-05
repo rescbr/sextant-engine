@@ -238,6 +238,15 @@ public:
         /// carry_pca / legacy_sketch_pca / pca_dims.
         std::string lineage_built_from;
         uint32_t lineage_generation = 0;
+        /// True when the build input is a tree's RECONSTRUCTIONS
+        /// (--input-tree). Engine-side guard for the "never refit on
+        /// reconstructions" rule (quantization-base P2): the build then
+        /// hard-fails unless every piece of fitted state is carried
+        /// (--anchor-quantizers grid + per-leaf anchors) or fitted from a
+        /// histogram of ORIGINALS (--fit-from-histogram). Measured cost of
+        /// violating it: L2² 0.0053 → 0.0625, recall −3.3 pp over 9
+        /// generations (gate 0b).
+        bool training_input_is_reconstructions = false;
         Schema filter_schema;        // empty = no filter columns (today's behavior)
 
         /// Filter column data (Phase C). When non-empty, filter column values

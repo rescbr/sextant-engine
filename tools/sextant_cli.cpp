@@ -711,6 +711,10 @@ int cmd_build_tree_pca(int argc, char* argv[]) {
         src_tree ? "reconstructions:" + input_tree_path : input_path;
     cfg.lineage_generation = src_tree
         ? src_tree->manifest().lineage.generation + 1u : 0u;
+    // Engine rule guard: reconstruction-input builds may not FIT anything;
+    // they must carry (--anchor-quantizers) or fit from a histogram of
+    // originals (--fit-from-histogram).
+    cfg.training_input_is_reconstructions = src_tree != nullptr;
     if (!payload_col.empty()) {
         if (!fdat_path.empty()) {
             std::cerr << "build-tree: --payload-col and --filter-data are "
