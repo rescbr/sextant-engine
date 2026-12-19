@@ -17,9 +17,9 @@ client (sibling repo `sextant-python`).
 
 **Status: v0.1.0.** The on-disk format is not finalized — indexes may need
 rebuilding between pre-1.0 releases. Trees mutated before the 2026-12-05
-routing-plane fix must be rebuilt. Lifecycle: **build → search → drop**,
-plus **live mutation** (insert / delete / vacuum) over the C ABI and
-Python. There is no CLI for mutation.
+routing-plane fix must be rebuilt. Lifecycle: **build → mutate → search**
+(live insert / delete / vacuum over the C ABI and Python — there is no CLI
+for mutation), then drop when done.
 
 ## Headline numbers
 
