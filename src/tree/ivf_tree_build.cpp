@@ -1994,10 +1994,12 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
                 const uint32_t plen = buf.payload_lens[i];
                 offsets[i] = acc;
                 lengths[i] = plen;
-                std::memcpy(pdata + acc,
-                            buf.payload_store.data() + buf.payload_offs[i],
-                            plen);
-                acc += plen;
+                if (plen > 0) {
+                    std::memcpy(pdata + acc,
+                                buf.payload_store.data() + buf.payload_offs[i],
+                                plen);
+                    acc += plen;
+                }
             }
         }
         lh->payload_extent_page = payload_page;

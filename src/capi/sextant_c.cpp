@@ -565,6 +565,86 @@ int sextant_insert_batch_filtered(void* index, const float* vectors,
     }
 }
 
+int sextant_insert_batch_payload(void* index, const float* vectors,
+                                 uint32_t n,
+                                 const void* const* filter_values,
+                                 const uint8_t* const* filter_nulls,
+                                 const uint64_t* payload_offsets,
+                                 const uint8_t* payload_data,
+                                 char* err, size_t err_len) {
+    auto* idx = reinterpret_cast<sextant::tree::IVFTreeIndex*>(index);
+    if (!idx || !vectors || n == 0) {
+        set_err(err, err_len,
+                "sextant_insert_batch_payload: null index/vectors or n=0");
+        return -1;
+    }
+    try {
+        const auto& schema = idx->filter_schema();
+        std::vector<sextant::ColumnData> cols;
+        if (!schema.columns.empty()) {
+            cols = make_filter_cols(schema, n, filter_values, filter_nulls,
+                                    "sextant_insert_batch_payload",
+                                    err, err_len);
+            if (cols.empty()) return -1;
+        } else if (filter_values || filter_nulls) {
+            set_err(err, err_len,
+                    "sextant_insert_batch_payload: filter_values/filter_nulls "
+                    "given for index without filter columns");
+            return -1;
+        }
+        if (idx->has_payload()) {
+            if (!payload_offsets) {
+                set_err(err, err_len,
+                        "sextant_insert_batch_payload: payload_offsets "
+                        "required for payload-bearing index");
+                return -1;
+            }
+            for (uint32_t r = 0; r < n; ++r) {
+                const uint64_t p0 = payload_offsets[r];
+                const uint64_t p1 = payload_offsets[r + 1];
+                if (p1 < p0) {
+                    set_err(err, err_len,
+                            "sextant_insert_batch_payload: payload offsets "
+                            "not monotone");
+                    return -1;
+                }
+                if (p1 - p0 > 0xFFFFFFFFull) {
+                    set_err(err, err_len,
+                            "sextant_insert_batch_payload: payload blob "
+                            "exceeds 4GB");
+                    return -1;
+                }
+                if (p1 > p0 && !payload_data) {
+                    set_err(err, err_len,
+                            "sextant_insert_batch_payload: payload_data "
+                            "required for non-empty payload");
+                    return -1;
+                }
+            }
+        } else if (payload_offsets || payload_data) {
+            set_err(err, err_len,
+                    "sextant_insert_batch_payload: payload given for index "
+                    "without payloads");
+            return -1;
+        }
+        const uint64_t base = idx->n_vectors();
+        std::vector<sextant::tree::IVFTreeIndex::InsertPoint> points;
+        points.reserve(n);
+        for (uint32_t i = 0; i < n; ++i)
+            points.push_back({vectors + static_cast<size_t>(i) * idx->dim(),
+                              static_cast<sextant::RowId>(base + i)});
+        idx->insert_batch(points, cols, payload_offsets, payload_data);
+        return 0;
+    } catch (const std::exception& e) {
+        set_err(err, err_len, e.what());
+        return -2;
+    } catch (...) {
+        set_err(err, err_len,
+                "sextant_insert_batch_payload: unknown exception");
+        return -3;
+    }
+}
+
 int sextant_delete_batch(void* index, const uint64_t* row_ids, uint32_t n,
                          char* err, size_t err_len) {
     auto* idx = reinterpret_cast<sextant::tree::IVFTreeIndex*>(index);
@@ -863,20 +943,26 @@ int64_t sextant_fetch_payload_row(const void* index, uint64_t row_id,
         return -1;
     }
     try {
-        auto blob = idx->fetch_row_payload(
-            static_cast<sextant::RowId>(row_id));
+        std::vector<uint8_t> blob;
+        if (!idx->fetch_row_payload(static_cast<sextant::RowId>(row_id),
+                                    blob)) {
+            set_err(err, err_len,
+                    "sextant_fetch_payload_row: no such row (deleted or "
+                    "out of range)");
+            return -2;
+        }
         const int64_t size = static_cast<int64_t>(blob.size());
-        if (out_buf && buf_capacity > 0)
+        if (out_buf && buf_capacity > 0 && !blob.empty())
             std::memcpy(out_buf, blob.data(),
                         std::min<size_t>(blob.size(), buf_capacity));
         return size;
     } catch (const std::exception& e) {
         set_err(err, err_len, e.what());
-        return -2;
+        return -3;
     } catch (...) {
         set_err(err, err_len,
                 "sextant_fetch_payload_row: unknown exception");
-        return -3;
+        return -4;
     }
 }
 
@@ -952,6 +1038,17 @@ int32_t sextant_index_filter_col(const void* index, uint32_t i,
         return 0;
     } catch (...) {
         return -5;
+    }
+}
+
+int sextant_index_has_payload(const void* index) {
+    if (!index) return -1;
+    try {
+        const auto& tree =
+            *reinterpret_cast<const sextant::tree::IVFTreeIndex*>(index);
+        return tree.has_payload() ? 1 : 0;
+    } catch (...) {
+        return -2;
     }
 }
 

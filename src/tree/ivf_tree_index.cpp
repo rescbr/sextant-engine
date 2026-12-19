@@ -380,6 +380,14 @@ std::unique_ptr<IVFTreeIndex> IVFTreeIndex::open(const std::string& path,
             idx->pca_leaf_base_[c] = global_id;
             global_id += static_cast<uint32_t>(nh->n_children);
         }
+        // Splits after build add leaves that the build-time PCA blob does
+        // not know about; rebuild PCA leaf centroids from the inline FP16
+        // leaf centroids when the counts diverge (unsplit static trees keep
+        // the exact build-time f32 blob).
+        if (static_cast<size_t>(global_id) * idx->pca_dims_ !=
+            idx->pca_leaf_centroids_.size()) {
+            idx->rebuild_pca_leaf_centroids_();
+        }
     }
     idx->io_->pool().quiesce();
 
@@ -751,17 +759,19 @@ bool IVFTreeIndex::fetch_vector(const uint8_t* leaf_ptr, uint32_t slot,
     return true;
 }
 
-std::vector<uint8_t> IVFTreeIndex::fetch_row_payload(RowId row_id) const {
+bool IVFTreeIndex::fetch_row_payload(RowId row_id,
+                                     std::vector<uint8_t>& out) const {
+    out.clear();
     uint32_t slot = 0;
     const int64_t leaf_id = debug_find_row(row_id, &slot);
-    if (leaf_id < 0) return {};
+    if (leaf_id < 0) return false;
     const auto& e = leaf_table_[static_cast<size_t>(leaf_id)];
     io::Buf buf = read_pages_(e.page, e.pages);
     const auto* lh = reinterpret_cast<const TreeLeafHeader*>(buf.data());
+    if (slot >= static_cast<uint32_t>(lh->count)) return false;
     if (lh->payload_extent_page == kInvalidPage
-        || lh->payload_extent_pages == 0
-        || slot >= static_cast<uint32_t>(lh->count))
-        return {};
+        || lh->payload_extent_pages == 0)
+        return true;
     // Payload extent layout (build_streaming_pca Phase E):
     // [count u32 offsets][count u32 lengths][data]
     io::Buf pbuf = read_pages_(lh->payload_extent_page,
@@ -771,8 +781,18 @@ std::vector<uint8_t> IVFTreeIndex::fetch_row_payload(RowId row_id) const {
         reinterpret_cast<const uint32_t*>(pbuf.data());
     const uint32_t* lengths = offsets + count;
     const uint8_t* data = reinterpret_cast<const uint8_t*>(lengths + count);
-    const uint8_t* blob = data + offsets[slot];
-    return std::vector<uint8_t>(blob, blob + lengths[slot]);
+    const uint32_t len = lengths[slot];
+    if (len > 0) {
+        const uint8_t* blob = data + offsets[slot];
+        out.assign(blob, blob + len);
+    }
+    return true;
+}
+
+std::vector<uint8_t> IVFTreeIndex::fetch_row_payload(RowId row_id) const {
+    std::vector<uint8_t> out;
+    fetch_row_payload(row_id, out);
+    return out;
 }
 
 bool IVFTreeIndex::fetch_row_vector(RowId row_id, float* out) const {

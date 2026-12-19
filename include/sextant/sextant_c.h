@@ -344,9 +344,12 @@ int sextant_fetch_vector(const void* index, const void* leaf_ptr,
 /// Fetch the payload blob for an exact row_id. Two-call pattern: pass
 /// out_buf=NULL/0 to get the full size, then call again with a buffer of
 /// at least that size (min(size, buf_capacity) bytes are copied).
-/// Returns the FULL blob size, or negative on failure (err set). Works
-/// any time the index is open; rows are located by a leaf-table scan.
-/// Payload-less indexes return 0.
+/// Returns the FULL blob size (>= 0), or a negative error with `err` set:
+/// -1 on bad arguments (null index), -2 when `row_id` does not exist
+/// (deleted or out of range, matching sextant_fetch_vector_row), and
+/// -3/-4 on internal errors. Live rows with an empty payload, and live
+/// rows on payload-less indexes, return 0. Works any time the index is
+/// open; rows are located by a leaf-table scan.
 int64_t sextant_fetch_payload_row(const void* index, uint64_t row_id,
                                   void* out_buf, uint32_t buf_capacity,
                                   char* err, size_t err_len);
@@ -367,6 +370,7 @@ uint64_t sextant_index_count(const void* index);
 // --- Index mutation (single-writer) -----------------------------------------
 
 /// Open a tree WRITABLE for mutation (sextant_insert_batch /
+/// sextant_insert_batch_filtered / sextant_insert_batch_payload /
 /// sextant_delete_batch / sextant_vacuum). Same as sextant_open_index but
 /// the file is opened O_RDWR; never search on a handle that a mutation is
 /// running against, and let a mutation fully return before the next
@@ -378,9 +382,12 @@ void* sextant_open_index_rw(const char* path, char* err, size_t err_len);
 /// Insert n vectors (row-major, dim from the index) into a WRITABLE
 /// index handle (sextant_open_index_rw). Row ids are assigned sequentially
 /// from the current logical count. Leaves that exceed 2×leaf_capacity
-/// grow via splits. Filter columns and payloads are not supported on the
-/// append path (error). Returns 0 on success, negative on failure.
-/// On success sextant_index_count reflects the new total.
+/// grow via splits. For indexes with filter columns use
+/// sextant_insert_batch_filtered (or sextant_insert_batch_payload); for
+/// indexes with payloads use sextant_insert_batch_payload (calling
+/// sextant_insert_batch on either returns an error). Returns 0 on success,
+/// negative on failure. On success sextant_index_count reflects the new
+/// total.
 int sextant_insert_batch(void* index, const float* vectors, uint32_t n,
                          char* err, size_t err_len);
 
@@ -398,6 +405,7 @@ int sextant_insert_batch(void* index, const float* vectors, uint32_t n,
 /// insert time (no under-proposal window) and the global cardinality
 /// table is updated. Indexes WITHOUT filter columns reject filter_values
 /// (use sextant_insert_batch); indexes WITH filter columns require it.
+/// Indexes WITH payloads must use sextant_insert_batch_payload (error).
 /// Returns 0 on success, negative on failure.
 int sextant_insert_batch_filtered(void* index, const float* vectors,
                                   uint32_t n,
@@ -405,9 +413,35 @@ int sextant_insert_batch_filtered(void* index, const float* vectors,
                                   const uint8_t* const* filter_nulls,
                                   char* err, size_t err_len);
 
+/// Insert n vectors with optional filter-column values and/or per-row
+/// payload blobs into a WRITABLE index handle. Mirrors
+/// sextant_build_push_validity():
+/// - `filter_values` / `filter_nulls`: follow sextant_insert_batch_filtered
+///   when the index has filter columns; pass NULL for both when the index
+///   has none (non-NULL on a filter-less index returns an error).
+/// - `payload_offsets` / `payload_data`: `n+1` monotone byte offsets
+///   delimiting `n` blobs in `payload_data` (required when
+///   sextant_index_has_payload(index) == 1; `payload_data` may be NULL only
+///   when every inserted row has a 0-byte payload). Pass NULL for both when
+///   the index has no payloads (non-NULL on a payload-less index returns an
+///   error).
+/// Works on plain, filter-only, payload-only, and filter+payload indexes.
+/// Row ids are assigned sequentially from the current logical count.
+/// Leaves that exceed 2×leaf_capacity grow via splits (splitting filter
+/// columns and payload extents with their rows). Returns 0 on success,
+/// negative on failure.
+int sextant_insert_batch_payload(void* index, const float* vectors,
+                                 uint32_t n,
+                                 const void* const* filter_values,
+                                 const uint8_t* const* filter_nulls,
+                                 const uint64_t* payload_offsets,
+                                 const uint8_t* payload_data,
+                                 char* err, size_t err_len);
+
 /// Delete the given row ids from a WRITABLE index handle. Not-found row
-/// ids are skipped (reported via spdlog). Deleted rows' codes are
-/// compacted; search summaries are refreshed by sextant_vacuum. Returns
+/// ids are skipped (reported via spdlog). Deleted rows' codes, filter
+/// column values, and per-row payload blobs are compacted/dropped with the
+/// row; search filter summaries are refreshed by sextant_vacuum. Returns
 /// 0 on success, negative on failure.
 int sextant_delete_batch(void* index, const uint64_t* row_ids, uint32_t n,
                          char* err, size_t err_len);
@@ -449,6 +483,11 @@ uint32_t sextant_index_filter_col_count(const void* index);
 int32_t sextant_index_filter_col(const void* index, uint32_t i,
                                  char* out_name, size_t name_len,
                                  int* out_type, int* out_nullable);
+
+/// Whether the index carries per-row payload blobs: 1 when present, 0 when
+/// absent, negative on error (e.g. NULL index). Read from the manifest;
+/// read-only-handle safe.
+int sextant_index_has_payload(const void* index);
 
 // --- Streaming push build ------------------------------------------------
 

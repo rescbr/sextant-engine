@@ -2,9 +2,9 @@
 
 Live insert / delete / vacuum over an existing index. Available through
 the C ABI (`sextant_insert_batch`, `sextant_insert_batch_filtered`,
-`sextant_delete_batch`, `sextant_vacuum` on an
-`sextant_open_index_rw` handle) and the Python client. **No CLI
-commands.** Measured results: [docs/mutation-gates-results.md]
+`sextant_insert_batch_payload`, `sextant_delete_batch`,
+`sextant_vacuum` on an `sextant_open_index_rw` handle) and the Python
+client. **No CLI commands.** Measured results: [docs/mutation-gates-results.md]
 (../mutation-gates-results.md); plane design:
 [docs/plane_v2_mutation_design.md](../plane_v2_mutation_design.md).
 
@@ -15,12 +15,15 @@ commands.** Measured results: [docs/mutation-gates-results.md]
   next search or mutation. Readers open separate read-only handles.
 - **Insert** assigns row ids sequentially from the current logical
   count. Leaves exceeding 2×leaf_capacity grow via splits. Filter
-  columns require the `_filtered` variant: per-leaf filter summaries
-  are recomputed exactly at insert time (no under-proposal window) and
-  the global cardinality table is updated. Payloads are not supported
-  on the insert path.
-- **Delete** compacts rows' codes eagerly (bit-exact, verbatim); the
-  engine rebuilds its routing state at each mutation commit.
+  columns require the `_filtered` (or `_payload`) variant: per-leaf
+  filter summaries are recomputed exactly at insert time (no
+  under-proposal window) and the global cardinality table is updated.
+  Payload-bearing indexes require `sextant_insert_batch_payload`, which
+  appends per-row payload blobs and splits payload extents alongside
+  leaves.
+- **Delete** compacts rows' codes (bit-exact, verbatim), filter column
+  values, and per-row payload blobs eagerly; the engine rebuilds its
+  routing state at each mutation commit.
 - **Vacuum** repairs stale filter summaries left by deletions only —
   it never refits quantizer state.
 

@@ -2083,8 +2083,12 @@ TEST(CApiFetch, ByRowAndRerankRecall) {
         // error ~1 unit is expected; squared distance stays well under 25.
         ASSERT_LT(acc, 25.0f) << "row " << i << " decoded too far off";
     }
+    ASSERT_EQ(sextant_index_has_payload(index), 1);
+    ASSERT_EQ(sextant_index_has_payload(nullptr), -1);
+    err[0] = '\0';
     ASSERT_EQ(sextant_fetch_payload_row(index, kN, nullptr, 0, err,
-                                        sizeof(err)), 0);
+                                        sizeof(err)), -2);
+    ASSERT_NE(err[0], '\0');
     ASSERT_LT(sextant_fetch_vector_row(index, kN, nullptr, err,
                                         sizeof(err)), 0);
 

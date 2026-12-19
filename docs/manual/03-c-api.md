@@ -109,7 +109,9 @@ int rc = sextant_fetch_vector_row(idx, row_id, out /*dim floats*/, err, sizeof e
 ```
 
 Stored codes are lossy — decoded vectors compare at ~1e-2 relative
-tolerance. Payload-less indexes return 0.
+tolerance. `sextant_fetch_payload_row` returns `-2` for missing/deleted
+rows (matching `sextant_fetch_vector_row`), and `0` for live rows with
+an empty payload or on payload-less indexes.
 
 ## Introspection
 
@@ -117,7 +119,8 @@ tolerance. Payload-less indexes return 0.
 `sextant_index_count` (logical rows, O(1) from the manifest),
 `sextant_index_live_count` (manifest n_vectors, rows indexed not leaf
 slots), `sextant_index_code_size` (bytes/vector), `sextant_index_metric`,
-`sextant_index_filter_col_count`, `sextant_index_filter_col(i, ...)`.
+`sextant_index_filter_col_count`, `sextant_index_filter_col(i, ...)`,
+`sextant_index_has_payload` (`1` if payload-bearing, `0` otherwise).
 
 ## Thread pool & scheduler
 
@@ -140,6 +143,8 @@ void* rw = sextant_open_index_rw(path, err, sizeof err);
 sextant_insert_batch(rw, vecs, n, err, sizeof err);
 sextant_insert_batch_filtered(rw, vecs, n, filter_values, filter_nulls,
                               err, sizeof err);
+sextant_insert_batch_payload(rw, vecs, n, filter_values, filter_nulls,
+                             payload_offsets, payload_data, err, sizeof err);
 sextant_delete_batch(rw, row_ids, n, err, sizeof err);
 sextant_vacuum(rw, err, sizeof err);
 sextant_close_index(rw);
@@ -150,11 +155,13 @@ sextant_close_index(rw);
   before the next search or mutation. Readers use separate read-only
   handles.
 - `sextant_insert_batch` assigns row ids sequentially; leaves over
-  2×leaf_capacity split. Plain inserts reject filter columns —
-  indexes with filter columns require `sextant_insert_batch_filtered`
-  (same value conventions as `sextant_build_push_validity`); indexes
-  without them reject it. Payloads are not supported on the insert path.
-- `sextant_delete_batch` skips not-found ids, compacts codes eagerly;
-  `sextant_vacuum` repairs filter summaries only.
+  2×leaf_capacity split. Plain inserts reject filter columns and
+  payloads: indexes with filter columns require
+  `sextant_insert_batch_filtered` (or `sextant_insert_batch_payload`),
+  and indexes with payloads require `sextant_insert_batch_payload` (same
+  value and offset conventions as `sextant_build_push_validity`).
+- `sextant_delete_batch` skips not-found ids and compacts codes, filter
+  values, and payload blobs eagerly; `sextant_vacuum` repairs filter
+  summaries only.
 
 Details: [06 — Mutation](06-mutation.md).

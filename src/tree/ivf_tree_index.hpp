@@ -557,12 +557,17 @@ public:
 
     // --- By-row fetch (the C-ABI product surface) ---
 
-    /// Fetch the exact payload blob for `row_id`: locates the row by
-    /// scanning the leaf table (direct reads, no search pin needed —
-    /// safe any time the index is open), then reads the leaf's payload
-    /// extent ([count offsets][count lengths][data] layout, see
-    /// build_streaming_pca Phase E). Empty when the row is absent or the
-    /// index has no payloads.
+    /// Fetch the exact payload blob for `row_id` into `out`: locates the row
+    /// by scanning the leaf table (direct reads, no search pin needed — safe
+    /// any time the index is open), then reads the leaf's payload extent
+    /// ([count offsets][count lengths][data] layout, see build_streaming_pca
+    /// Phase E). Returns false when the row is absent (deleted or out of
+    /// range); returns true with `out` empty for a live row with an empty
+    /// payload or on a payload-less index.
+    bool fetch_row_payload(RowId row_id, std::vector<uint8_t>& out) const;
+
+    /// Convenience overload returning the payload bytes directly (empty when
+    /// the row is absent, has an empty payload, or the index has no payloads).
     std::vector<uint8_t> fetch_row_payload(RowId row_id) const;
 
     /// Decode the stored (lossy) vector for `row_id` — same decode path
@@ -612,6 +617,10 @@ public:
     /// Read from the manifest; read-only-handle safe.
     const Schema& filter_schema() const { return manifest_.schema; }
 
+    /// True when the index was built with per-row payload blobs.
+    /// Read from the manifest; read-only-handle safe.
+    bool has_payload() const { return manifest_.schema.has_payload; }
+
     /// Safe metric accessor: works even when quantizer_ is null (local_pq).
     /// Uses the manifest's metric field (stored for all trees).
     MetricKind metric() const {
@@ -655,9 +664,7 @@ public:
     // are not yet maintained by the append path).
 
     /// A single point to insert: vector + row_id. Row ids are assigned
-    /// sequentially from the manifest's live count by insert_batch;
-    /// payloads are not yet supported on the append path (payload-bearing
-    /// indexes refuse insert).
+    /// sequentially from the manifest's live count by insert_batch.
     struct InsertPoint {
         const float* vector;
         RowId row_id;
@@ -666,7 +673,8 @@ public:
     /// Insert a batch of points. Routes each to its nearest leaf, groups by
     /// leaf, grows each affected leaf once, appends codes/row_ids via the
     /// family's append_encode (frozen per-leaf quantizer state — never
-    /// refit), recomputes the per-leaf filter summaries EAGERLY from the
+    /// refit), appends per-row payload blobs (when the tree has payloads),
+    /// recomputes the per-leaf filter summaries EAGERLY from the
     /// full post-insert column data (exact min/max + blooms — no
     /// under-proposal window), updates the global CardinalityTable and
     /// re-persists its blob, and commits. Leaves that exceed
@@ -678,8 +686,15 @@ public:
     /// the build's BuildConfig.filter_cols). Required (non-empty) when the
     /// tree has filter columns; must be empty otherwise. NULL handling
     /// follows ColumnData::null_mask (nullable columns only).
+    ///
+    /// `payload_offsets` / `payload_data`: `points.size() + 1` monotone byte
+    /// offsets into `payload_data` delimiting each point's opaque payload
+    /// blob. Required (non-null `payload_offsets`) when the tree has
+    /// payloads; must both be null otherwise.
     void insert_batch(const std::vector<InsertPoint>& points,
-                      const std::vector<ColumnData>& filter_cols = {});
+                      const std::vector<ColumnData>& filter_cols = {},
+                      const uint64_t* payload_offsets = nullptr,
+                      const uint8_t* payload_data = nullptr);
 
     /// Delete a batch of row_ids: find (leaf, slot) by scanning row_id
     /// arrays, compact survivors via coder->compact, mark summary_dirty,

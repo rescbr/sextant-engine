@@ -635,7 +635,7 @@ void IVFTreeIndex::commit_mutable_(PageAllocator& alloc,
     superblock_.commit(file_);
     file_.sync();
     alloc.clear_free_list();
-    reload_after_commit_();
+    reload_after_commit_(structure_changed);
 }
 
 namespace {
@@ -646,6 +646,137 @@ inline uint64_t filter_base_of(const TreeLeafHeader* lh,
                                const LeafGeometry& geo) {
     return (lh->filter_columns_offset != 0) ? lh->filter_columns_offset
                                             : geo.filter_offset;
+}
+
+// Per-leaf payload blobs in memory ([count offsets][count lengths][data]).
+struct LeafPayloads {
+    std::vector<uint32_t> offsets;
+    std::vector<uint32_t> lengths;
+    std::vector<uint8_t>  data;
+};
+
+/// Read a leaf's payload extent into memory. Produces `count` empty blobs when
+/// `count == 0` or the leaf has no payload extent.
+LeafPayloads read_leaf_payloads(const PageFile& file,
+                                const TreeLeafHeader* lh,
+                                uint32_t count) {
+    LeafPayloads out;
+    out.offsets.assign(count, 0);
+    out.lengths.assign(count, 0);
+    if (count == 0 || lh->payload_extent_page == kInvalidPage ||
+        lh->payload_extent_pages == 0) {
+        return out;
+    }
+    const size_t nbytes =
+        static_cast<size_t>(lh->payload_extent_pages) * kPageSize;
+    std::vector<uint8_t> pbuf(nbytes);
+    file.read_pages(lh->payload_extent_page, lh->payload_extent_pages,
+                    pbuf.data());
+    const uint64_t hdr_bytes = static_cast<uint64_t>(count) * 8;
+    if (hdr_bytes > pbuf.size()) {
+        throw Error(ErrorCode::CorruptIndex,
+                    "read_leaf_payloads: payload extent smaller than header");
+    }
+    const uint32_t* offs = reinterpret_cast<const uint32_t*>(pbuf.data());
+    const uint32_t* lens = offs + count;
+    const uint8_t* pdata = reinterpret_cast<const uint8_t*>(lens + count);
+    const uint64_t avail = pbuf.size() - hdr_bytes;
+
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (static_cast<uint64_t>(offs[i]) + lens[i] > avail) {
+            throw Error(ErrorCode::CorruptIndex,
+                        "read_leaf_payloads: slot " + std::to_string(i) +
+                        " out of bounds");
+        }
+        total += lens[i];
+    }
+    out.data.reserve(static_cast<size_t>(total));
+    for (uint32_t i = 0; i < count; ++i) {
+        out.offsets[i] = static_cast<uint32_t>(out.data.size());
+        out.lengths[i] = lens[i];
+        if (lens[i] > 0) {
+            out.data.insert(out.data.end(),
+                            pdata + offs[i], pdata + offs[i] + lens[i]);
+        }
+    }
+    return out;
+}
+
+/// Write a payload extent matching build_streaming_pca Phase E layout.
+/// Reuses `old_page` in place (shrinking tail pages) when it fits, or
+/// allocates a new extent and frees `old_page`. Frees `old_page` and returns
+/// {kInvalidPage, 0} when `lp` is empty (count == 0).
+std::pair<PageId, uint32_t> write_leaf_payloads(PageFile& file,
+                                                PageAllocator& alloc,
+                                                PageId old_page,
+                                                uint32_t old_pages,
+                                                const LeafPayloads& lp) {
+    const uint32_t count = static_cast<uint32_t>(lp.lengths.size());
+    if (count == 0) {
+        if (old_page != kInvalidPage && old_pages > 0) {
+            alloc.free_extent(file, old_page, old_pages);
+        }
+        return {kInvalidPage, 0};
+    }
+    uint64_t total_data = 0;
+    for (uint32_t i = 0; i < count; ++i) total_data += lp.lengths[i];
+    if (total_data > std::numeric_limits<uint32_t>::max()) {
+        throw Error(ErrorCode::InvalidParam,
+                    "write_leaf_payloads: leaf payload data exceeds 4 GiB");
+    }
+    const uint64_t payload_bytes =
+        static_cast<uint64_t>(count) * 8 + total_data;
+    const uint32_t new_npg = static_cast<uint32_t>(
+        (payload_bytes + kPageSize - 1) / kPageSize);
+    std::vector<uint8_t> pbuf(static_cast<size_t>(new_npg) * kPageSize, 0);
+    uint32_t* offs = reinterpret_cast<uint32_t*>(pbuf.data());
+    uint32_t* lens = offs + count;
+    uint8_t* pdata = reinterpret_cast<uint8_t*>(lens + count);
+    uint32_t acc = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t plen = lp.lengths[i];
+        offs[i] = acc;
+        lens[i] = plen;
+        if (plen > 0) {
+            std::memcpy(pdata + acc, lp.data.data() + lp.offsets[i], plen);
+            acc += plen;
+        }
+    }
+    if (old_page != kInvalidPage && old_pages > 0 && new_npg <= old_pages) {
+        file.write_pages(old_page, new_npg, pbuf.data());
+        if (new_npg < old_pages) {
+            alloc.free_extent(file, old_page + new_npg, old_pages - new_npg);
+        }
+        return {old_page, new_npg};
+    }
+    const PageId new_page = alloc.alloc_extent(file, new_npg);
+    file.write_pages(new_page, new_npg, pbuf.data());
+    if (old_page != kInvalidPage && old_pages > 0) {
+        alloc.free_extent(file, old_page, old_pages);
+    }
+    return {new_page, new_npg};
+}
+
+/// Select a subset of payload slots (used by split_leaf_ and delete_batch).
+LeafPayloads select_leaf_payloads(const LeafPayloads& src,
+                                  const std::vector<uint32_t>& slots) {
+    LeafPayloads out;
+    out.offsets.reserve(slots.size());
+    out.lengths.reserve(slots.size());
+    uint64_t total = 0;
+    for (uint32_t s : slots) total += src.lengths[s];
+    out.data.reserve(static_cast<size_t>(total));
+    for (uint32_t s : slots) {
+        const uint32_t plen = src.lengths[s];
+        out.offsets.push_back(static_cast<uint32_t>(out.data.size()));
+        out.lengths.push_back(plen);
+        if (plen > 0) {
+            const uint8_t* p = src.data.data() + src.offsets[s];
+            out.data.insert(out.data.end(), p, p + plen);
+        }
+    }
+    return out;
 }
 }  // namespace
 
@@ -717,9 +848,13 @@ uint32_t IVFTreeIndex::split_leaf_(uint32_t leaf_id, PageAllocator& alloc) {
         }
     }
 
-    // 4. Read old row_ids + filter column data (if present).
+    // 4. Read old row_ids + filter column data + payloads (if present).
     const bool has_filter = manifest_.schema.n_filter_columns() > 0;
+    const bool has_payload = manifest_.schema.has_payload;
+    const PageId old_payload_page = old_lh->payload_extent_page;
+    const uint32_t old_payload_pages = old_lh->payload_extent_pages;
     std::vector<ColumnData> old_filter_cols;
+    LeafPayloads old_payloads;
     std::vector<RowId> old_rids(count);
     {
         const uint8_t* rb = old_buf.data() + old_geo.rowids_offset;
@@ -733,6 +868,9 @@ uint32_t IVFTreeIndex::split_leaf_(uint32_t leaf_id, PageAllocator& alloc) {
                                         old_buf.data()),
                                     old_geo),
                             count, manifest_.schema, old_filter_cols);
+    }
+    if (has_payload) {
+        old_payloads = read_leaf_payloads(file_, old_lh, count);
     }
 
     // 5. Helper lambda to write a new leaf from a group of vector indices.
@@ -839,6 +977,18 @@ uint32_t IVFTreeIndex::split_leaf_(uint32_t leaf_id, PageAllocator& alloc) {
             }
             nlh->plane_offset = static_cast<uint32_t>(plane_off);
         }
+        if (has_payload) {
+            auto group_payloads = select_leaf_payloads(old_payloads, group);
+            // Allocate a fresh payload extent per split child; the old
+            // payload extent is freed once after both children are written.
+            auto [ppage, pnpg] = write_leaf_payloads(
+                file_, alloc, kInvalidPage, 0, group_payloads);
+            nlh->payload_extent_page = ppage;
+            nlh->payload_extent_pages = pnpg;
+        } else {
+            nlh->payload_extent_page = kInvalidPage;
+            nlh->payload_extent_pages = 0;
+        }
         nlh->header_crc = header_crc(nlh, offsetof(TreeLeafHeader, header_crc));
 
         const PageId page = alloc.alloc_extent(file_, npg);
@@ -850,8 +1000,11 @@ uint32_t IVFTreeIndex::split_leaf_(uint32_t leaf_id, PageAllocator& alloc) {
     auto entry0 = write_leaf_from_group(plan.group0);
     auto entry1 = write_leaf_from_group(plan.group1);
 
-    // 7. Free the old leaf extent.
+    // 7. Free the old leaf extent (and its old payload extent, if any).
     alloc.free_extent(file_, leaf_table_[leaf_id].page, leaf_table_[leaf_id].pages);
+    if (old_payload_page != kInvalidPage && old_payload_pages > 0) {
+        alloc.free_extent(file_, old_payload_page, old_payload_pages);
+    }
 
     // 8. Update the leaf table: entry[leaf_id] = leaf0, new entry = leaf1.
     uint32_t new_leaf_id = static_cast<uint32_t>(leaf_table_.size());
@@ -1282,16 +1435,20 @@ int64_t IVFTreeIndex::debug_find_row(RowId row_id, uint32_t* slot_out) const {
 // ===========================================================================
 
 void IVFTreeIndex::insert_batch(const std::vector<InsertPoint>& points,
-                                const std::vector<ColumnData>& filter_cols) {
+                                const std::vector<ColumnData>& filter_cols,
+                                const uint64_t* payload_offsets,
+                                const uint8_t* payload_data) {
     if (points.empty()) return;
     require_writable_();
     const bool has_filter = manifest_.schema.n_filter_columns() > 0;
+    const bool has_payload = manifest_.schema.has_payload;
     if (has_filter) {
         if (filter_cols.size() != manifest_.schema.columns.size())
             throw Error(ErrorCode::InvalidParam,
                 "insert_batch: tree has filter columns; pass one ColumnData "
                 "per schema column via insert_batch(points, filter_cols) "
-                "(C ABI: sextant_insert_batch_filtered)");
+                "(C ABI: sextant_insert_batch_filtered / "
+                "sextant_insert_batch_payload)");
         for (const auto& c : filter_cols)
             if (c.fixed_data.size() || c.str_offsets.size() ||
                 c.set_counts.size()) {
@@ -1329,10 +1486,32 @@ void IVFTreeIndex::insert_batch(const std::vector<InsertPoint>& points,
             "insert_batch: filter_cols given for a tree without filter "
             "columns");
     }
-    if (manifest_.schema.has_payload) {
-        throw Error(ErrorCode::NotImplemented,
-            "insert_batch does not support payload-bearing indexes yet "
-            "(payload extent remapping is not implemented)");
+    if (has_payload) {
+        if (!payload_offsets) {
+            throw Error(ErrorCode::InvalidParam,
+                "insert_batch: tree has payloads; pass payload_offsets and "
+                "payload_data via insert_batch(..., payload_offsets, "
+                "payload_data) (C ABI: sextant_insert_batch_payload)");
+        }
+        for (size_t i = 0; i < points.size(); ++i) {
+            const uint64_t p0 = payload_offsets[i];
+            const uint64_t p1 = payload_offsets[i + 1];
+            if (p1 < p0) {
+                throw Error(ErrorCode::InvalidParam,
+                    "insert_batch: payload_offsets not monotone");
+            }
+            if (p1 - p0 > std::numeric_limits<uint32_t>::max()) {
+                throw Error(ErrorCode::InvalidParam,
+                    "insert_batch: payload blob exceeds 4 GiB");
+            }
+            if (p1 > p0 && !payload_data) {
+                throw Error(ErrorCode::InvalidParam,
+                    "insert_batch: payload_data is null for non-empty payload");
+            }
+        }
+    } else if (payload_offsets || payload_data) {
+        throw Error(ErrorCode::InvalidParam,
+            "insert_batch: payload given for a tree without payloads");
     }
     if (plane_) ensure_plane_writer_();  // throws for non-b1g planes
     const auto t0 = std::chrono::steady_clock::now();
@@ -1497,6 +1676,37 @@ void IVFTreeIndex::insert_batch(const std::vector<InsertPoint>& points,
         } else {
             nlh->filter_columns_offset = 0;
         }
+        if (has_payload) {
+            LeafPayloads lp = read_leaf_payloads(file_, lh, old_count);
+            uint64_t extra_bytes = 0;
+            for (uint32_t idx : indices) {
+                extra_bytes += payload_offsets[idx + 1] - payload_offsets[idx];
+            }
+            if (lp.data.size() + extra_bytes >
+                std::numeric_limits<uint32_t>::max()) {
+                throw Error(ErrorCode::InvalidParam,
+                    "insert_batch: leaf payload data exceeds 4 GiB");
+            }
+            lp.offsets.reserve(new_count);
+            lp.lengths.reserve(new_count);
+            lp.data.reserve(lp.data.size() + static_cast<size_t>(extra_bytes));
+            for (uint32_t idx : indices) {
+                const uint64_t p0 = payload_offsets[idx];
+                const uint64_t p1 = payload_offsets[idx + 1];
+                const uint32_t plen = static_cast<uint32_t>(p1 - p0);
+                lp.offsets.push_back(static_cast<uint32_t>(lp.data.size()));
+                lp.lengths.push_back(plen);
+                if (plen > 0) {
+                    lp.data.insert(lp.data.end(),
+                                   payload_data + p0, payload_data + p1);
+                }
+            }
+            auto [ppage, pnpg] = write_leaf_payloads(
+                file_, alloc, lh->payload_extent_page, lh->payload_extent_pages,
+                lp);
+            nlh->payload_extent_page = ppage;
+            nlh->payload_extent_pages = pnpg;
+        }
         nlh->header_crc = header_crc(nlh, offsetof(TreeLeafHeader, header_crc));
 
         write_leaf_(leaf_id, nb, new_npg, alloc);
@@ -1597,14 +1807,6 @@ void IVFTreeIndex::insert_batch(const std::vector<InsertPoint>& points,
 void IVFTreeIndex::delete_batch(const std::vector<RowId>& row_ids) {
     if (row_ids.empty()) return;
     require_writable_();
-    // Payload guard: compaction below rewrites codes/row_ids/filter columns
-    // but never rewrites the payload offset/len arrays, so any delete on a
-    // payload-bearing index would silently desync fetch_payload.
-    if (manifest_.schema.has_payload) {
-        throw Error(ErrorCode::NotImplemented,
-            "delete_batch not supported on payload-bearing indexes "
-            "(payload extent remapping not implemented)");
-    }
     if (plane_) ensure_plane_writer_();  // throws for non-b1g planes
     const auto t0 = std::chrono::steady_clock::now();
     const uint32_t summary_size = manifest_.summary_size;
@@ -1745,9 +1947,25 @@ void IVFTreeIndex::delete_batch(const std::vector<RowId>& row_ids) {
             nlh->plane_offset = static_cast<uint32_t>(plane_off);
         }
 
+        // --- Compact per-leaf payload extent (drop deleted rows' blobs) ---
+        if (manifest_.schema.has_payload) {
+            LeafPayloads new_payloads;
+            if (new_count > 0) {
+                auto old_payloads = read_leaf_payloads(file_, lh, count);
+                new_payloads = select_leaf_payloads(old_payloads, survivors);
+            }
+            auto [ppage, pnpg] = write_leaf_payloads(
+                file_, alloc, lh->payload_extent_page, lh->payload_extent_pages,
+                new_payloads);
+            nlh->payload_extent_page = ppage;
+            nlh->payload_extent_pages = pnpg;
+        }
+
         // --- Update header ---
         nlh->filter_columns_offset =
-            static_cast<uint32_t>(new_fbase);
+            (manifest_.schema.n_filter_columns() > 0)
+                ? static_cast<uint32_t>(new_fbase)
+                : 0;
         nlh->extent_pages = new_npg;
         nlh->summary_dirty = 1;  // summary is now stale (deleted rows)
         nlh->header_crc = header_crc(nlh, offsetof(TreeLeafHeader, header_crc));

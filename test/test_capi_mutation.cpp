@@ -10,9 +10,7 @@
 
 #include <sextant/sextant_c.h>
 
-#include "tree/ivf_tree_index.hpp"
-#include "tree/plane.hpp"
-
+#include "tree/fsck.hpp"
 #include "tree/ivf_tree_index.hpp"
 #include "tree/plane.hpp"
 
@@ -25,6 +23,7 @@
 #include <limits>
 #include <random>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -771,4 +770,523 @@ TEST(CApiMutation, FilteredInsertRejectsPlainInsertOnFilterTree) {
         << fx.err;
     EXPECT_EQ(sextant_index_count(fx.idx),
               static_cast<uint64_t>(FilteredTree::kRows + 4));
+}
+
+// ---------------------------------------------------------------------------
+// Issue #3 & #4: sextant_index_has_payload + sextant_fetch_payload_row
+// negative error (-2) on missing/deleted rows vs 0 on live empty payloads.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// Pack a vector of strings into (offsets, data) for build_push / insert_batch_payload.
+void pack_payloads(const std::vector<std::string>& blobs,
+                   std::vector<uint64_t>& offsets,
+                   std::vector<uint8_t>& data) {
+    offsets.clear();
+    data.clear();
+    offsets.reserve(blobs.size() + 1);
+    offsets.push_back(0);
+    for (const auto& s : blobs) {
+        data.insert(data.end(), s.begin(), s.end());
+        offsets.push_back(data.size());
+    }
+}
+
+/// Helper to fetch a payload via the two-call size-probe pattern.
+int64_t fetch_payload_str(const void* index, uint64_t row_id,
+                          std::string& out, char* err, size_t err_len) {
+    out.clear();
+    if (err && err_len) err[0] = '\0';
+    int64_t sz = sextant_fetch_payload_row(index, row_id, nullptr, 0,
+                                           err, err_len);
+    if (sz <= 0) return sz;
+    out.resize(static_cast<size_t>(sz));
+    int64_t sz2 = sextant_fetch_payload_row(index, row_id, out.data(),
+                                            static_cast<uint32_t>(sz),
+                                            err, err_len);
+    EXPECT_EQ(sz2, sz);
+    return sz2;
+}
+
+}  // namespace
+
+TEST(CApiMutation, PayloadMetadataAndMissingRowFetch) {
+    // 1. Payload-less tree: has_payload == 0, live row -> 0, missing/deleted -> -2.
+    TreeFixture plain("local_scalar", 200, 17);
+    EXPECT_EQ(sextant_index_has_payload(nullptr), -1);
+    EXPECT_EQ(sextant_index_has_payload(plain.idx), 0);
+    {
+        void* ro = sextant_open_index(plain.path.c_str(), 0, 0, plain.err,
+                                      sizeof(plain.err));
+        ASSERT_NE(ro, nullptr) << plain.err;
+        EXPECT_EQ(sextant_index_has_payload(ro), 0);
+        std::string got;
+        EXPECT_EQ(fetch_payload_str(ro, 0, got, plain.err, sizeof(plain.err)), 0);
+        EXPECT_EQ(fetch_payload_str(ro, kBaseN, got, plain.err, sizeof(plain.err)), -2);
+        EXPECT_NE(plain.err[0], '\0');
+        sextant_close_index(ro);
+    }
+    const uint64_t del0 = 5;
+    ASSERT_EQ(sextant_delete_batch(plain.idx, &del0, 1, plain.err,
+                                   sizeof(plain.err)), 0) << plain.err;
+    {
+        std::string got;
+        EXPECT_EQ(fetch_payload_str(plain.idx, del0, got, plain.err,
+                                    sizeof(plain.err)), -2);
+        EXPECT_NE(plain.err[0], '\0');
+        EXPECT_EQ(fetch_payload_str(plain.idx, 6, got, plain.err,
+                                    sizeof(plain.err)), 0);
+    }
+    // Reject payload arguments on a payload-less tree.
+    {
+        const uint64_t offs[2] = {0, 0};
+        EXPECT_EQ(sextant_insert_batch_payload(
+                      plain.idx, plain.row(0), 1, nullptr, nullptr, offs,
+                      nullptr, plain.err, sizeof(plain.err)), -1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1: payload-only index — insert (with splits, empty & multi-page
+// blobs), delete (compaction + missing-row -2), vacuum, reopen, fsck.
+// ---------------------------------------------------------------------------
+
+TEST(CApiMutation, PayloadOnlyInsertDeleteSplitFsck) {
+    constexpr uint32_t kInitN = 300;
+    constexpr uint32_t kAdd1 = 260;  // forces splits at leaf_capacity=40
+    constexpr uint32_t kAdd2 = 20;   // all-empty payloads (payload_data=NULL)
+    std::vector<std::vector<float>> centers;
+    auto all_vecs = make_corpus(kInitN + kAdd1 + kAdd2, 41, centers);
+
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              "capi_mut_payload_only.tree").string();
+    std::filesystem::remove(path);
+    char err[512] = {0};
+
+    std::vector<std::string> truth(kInitN + kAdd1 + kAdd2);
+    for (uint32_t i = 0; i < kInitN; ++i) {
+        if (i % 7 == 0) truth[i] = "";  // empty payload on live row
+        else truth[i] = "base_row_" + std::to_string(i) + "_payload";
+    }
+    for (uint32_t i = 0; i < kAdd1; ++i) {
+        const uint32_t r = kInitN + i;
+        if (i % 11 == 0) truth[r] = "";  // empty
+        else if (i % 37 == 0) truth[r] = std::string(6000, static_cast<char>('A' + (i % 26)));  // >1 page
+        else truth[r] = "ins1_row_" + std::to_string(r) + "_blob";
+    }
+    for (uint32_t i = 0; i < kAdd2; ++i) {
+        truth[kInitN + kAdd1 + i] = "";
+    }
+
+    // Build payload-only tree.
+    {
+        sextant_build_opts bopts = sextant_default_build_opts();
+        bopts.quantizer = "local_scalar";
+        bopts.k_root = 4;
+        bopts.leaf_capacity = 40;
+        bopts.num_threads = 1;
+        void* b = sextant_build_begin(&bopts, kDim, nullptr, 0,
+                                      /*has_payload=*/1, err, sizeof(err));
+        ASSERT_NE(b, nullptr) << err;
+        std::vector<uint64_t> offs;
+        std::vector<uint8_t> pdata;
+        pack_payloads(std::vector<std::string>(truth.begin(),
+                                               truth.begin() + kInitN),
+                      offs, pdata);
+        ASSERT_EQ(sextant_build_push(b, all_vecs.data(), kInitN, nullptr,
+                                     offs.data(), pdata.data(), err,
+                                     sizeof(err)), 0) << err;
+        ASSERT_EQ(sextant_build_finish(b, path.c_str(), err, sizeof(err)), 0)
+            << err;
+    }
+
+    void* idx = sextant_open_index_rw(path.c_str(), err, sizeof(err));
+    ASSERT_NE(idx, nullptr) << err;
+    EXPECT_EQ(sextant_index_has_payload(idx), 1);
+
+    // Plain and filtered-only inserts must fail loudly on a payload tree.
+    EXPECT_LT(sextant_insert_batch(idx, all_vecs.data(), 1, err, sizeof(err)), 0);
+    EXPECT_LT(sextant_insert_batch_filtered(idx, all_vecs.data(), 1, nullptr,
+                                            nullptr, err, sizeof(err)), 0);
+    // Validation errors on sextant_insert_batch_payload:
+    EXPECT_EQ(sextant_insert_batch_payload(idx, all_vecs.data(), 1, nullptr,
+                                           nullptr, nullptr, nullptr, err,
+                                           sizeof(err)), -1);
+    {
+        const uint64_t bad_offs[2] = {5, 2};
+        EXPECT_EQ(sextant_insert_batch_payload(idx, all_vecs.data(), 1, nullptr,
+                                               nullptr, bad_offs, nullptr, err,
+                                               sizeof(err)), -1);
+        const uint64_t non_empty_offs[2] = {0, 4};
+        EXPECT_EQ(sextant_insert_batch_payload(idx, all_vecs.data(), 1, nullptr,
+                                               nullptr, non_empty_offs, nullptr,
+                                               err, sizeof(err)), -1);
+        const void* dummy_fv[1] = {nullptr};
+        const uint64_t ok_offs[2] = {0, 0};
+        EXPECT_EQ(sextant_insert_batch_payload(idx, all_vecs.data(), 1, dummy_fv,
+                                               nullptr, ok_offs, nullptr, err,
+                                               sizeof(err)), -1);
+    }
+
+    // Batch 1: mixed empty / small / multi-page payloads (triggers splits).
+    {
+        std::vector<uint64_t> offs;
+        std::vector<uint8_t> pdata;
+        pack_payloads(std::vector<std::string>(truth.begin() + kInitN,
+                                               truth.begin() + kInitN + kAdd1),
+                      offs, pdata);
+        ASSERT_EQ(sextant_insert_batch_payload(
+                      idx, all_vecs.data() + static_cast<size_t>(kInitN) * kDim,
+                      kAdd1, nullptr, nullptr, offs.data(), pdata.data(),
+                      err, sizeof(err)), 0) << err;
+    }
+
+    // Batch 2: all-empty payloads with payload_data == nullptr.
+    {
+        std::vector<uint64_t> offs(kAdd2 + 1, 0);
+        ASSERT_EQ(sextant_insert_batch_payload(
+                      idx,
+                      all_vecs.data() + static_cast<size_t>(kInitN + kAdd1) * kDim,
+                      kAdd2, nullptr, nullptr, offs.data(), nullptr,
+                      err, sizeof(err)), 0) << err;
+    }
+    EXPECT_EQ(sextant_index_count(idx),
+              static_cast<uint64_t>(kInitN + kAdd1 + kAdd2));
+
+    // Verify every single row's payload (live empty -> 0, non-empty -> exact).
+    for (uint32_t r = 0; r < kInitN + kAdd1 + kAdd2; ++r) {
+        std::string got;
+        int64_t sz = fetch_payload_str(idx, r, got, err, sizeof(err));
+        ASSERT_EQ(sz, static_cast<int64_t>(truth[r].size()))
+            << "row " << r << " err=" << err;
+        EXPECT_EQ(got, truth[r]) << "row " << r;
+    }
+
+    // Delete a mix of base + inserted rows (including empty & multi-page rows).
+    std::vector<uint64_t> doomed;
+    std::vector<bool> deleted(kInitN + kAdd1 + kAdd2, false);
+    for (uint32_t r = 0; r < kInitN + kAdd1 + kAdd2; r += 3) {
+        doomed.push_back(r);
+        deleted[r] = true;
+    }
+    ASSERT_EQ(sextant_delete_batch(idx, doomed.data(),
+                                   static_cast<uint32_t>(doomed.size()),
+                                   err, sizeof(err)), 0) << err;
+    EXPECT_EQ(sextant_index_count(idx),
+              static_cast<uint64_t>(kInitN + kAdd1 + kAdd2 - doomed.size()));
+    ASSERT_EQ(sextant_vacuum(idx, err, sizeof(err)), 0) << err;
+
+    // Reopen read-only and verify every row (deleted -> -2, survivor -> exact).
+    sextant_close_index(idx);
+    void* ro = sextant_open_index(path.c_str(), 0, 0, err, sizeof(err));
+    ASSERT_NE(ro, nullptr) << err;
+    EXPECT_EQ(sextant_index_has_payload(ro), 1);
+    for (uint32_t r = 0; r < kInitN + kAdd1 + kAdd2; ++r) {
+        std::string got;
+        int64_t sz = fetch_payload_str(ro, r, got, err, sizeof(err));
+        if (deleted[r]) {
+            EXPECT_EQ(sz, -2) << "deleted row " << r;
+            EXPECT_NE(err[0], '\0');
+        } else {
+            ASSERT_EQ(sz, static_cast<int64_t>(truth[r].size()))
+                << "survivor row " << r << " err=" << err;
+            EXPECT_EQ(got, truth[r]) << "survivor row " << r;
+        }
+    }
+    sextant_close_index(ro);
+
+    // fsck must report zero page leaks, overlaps, or CRC errors.
+    auto fres = sextant::tree::fsck(path);
+    EXPECT_TRUE(fres.all_ok()) << fres.summary();
+    std::filesystem::remove(path);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1: combined filter columns + payloads + routing plane + splits +
+// delete + vacuum + reopen + fsck.
+// ---------------------------------------------------------------------------
+
+TEST(CApiMutation, FilteredAndPayloadInsertDeleteSplitVacuum) {
+    constexpr uint32_t kInitN = 240;
+    constexpr uint32_t kAddN = 200;
+    std::vector<std::vector<float>> centers;
+    auto all_vecs = make_corpus(kInitN + kAddN, 53, centers);
+
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              "capi_mut_filter_payload.tree").string();
+    std::filesystem::remove(path);
+    char err[512] = {0};
+
+    std::vector<int32_t> years(kInitN + kAddN);
+    std::vector<uint8_t> year_nulls(kInitN + kAddN, 0);
+    std::vector<std::string> cats(kInitN + kAddN);
+    std::vector<std::string> payloads(kInitN + kAddN);
+    for (uint32_t i = 0; i < kInitN; ++i) {
+        years[i] = 2000 + static_cast<int32_t>(i % 20);
+        year_nulls[i] = (i % 10 == 3) ? 1 : 0;
+        cats[i] = "cat_" + std::to_string(i % 4);
+        payloads[i] = (i % 5 == 0) ? "" : ("fp_base_" + std::to_string(i));
+    }
+    for (uint32_t i = 0; i < kAddN; ++i) {
+        const uint32_t r = kInitN + i;
+        years[r] = 2060 + static_cast<int32_t>(i % 10);  // out of build range
+        year_nulls[r] = (i % 13 == 4) ? 1 : 0;
+        cats[r] = "brand_new_" + std::to_string(i % 2);  // new category
+        payloads[r] = (i % 6 == 0) ? "" : ("fp_ins_" + std::to_string(r));
+    }
+
+    // Build with filter columns + payloads + plane (default on) + tiny leaf cap.
+    {
+        sextant_build_opts bopts = sextant_default_build_opts();
+        bopts.quantizer = "local_scalar";
+        bopts.k_root = 4;
+        bopts.leaf_capacity = 50;
+        bopts.num_threads = 1;
+        sextant_filter_col_def cols[2] = {
+            {"year", SEXTANT_COL_INT32, 1},
+            {"category", SEXTANT_COL_STRING, 0},
+        };
+        void* b = sextant_build_begin(&bopts, kDim, cols, 2,
+                                      /*has_payload=*/1, err, sizeof(err));
+        ASSERT_NE(b, nullptr) << err;
+        std::vector<const char*> cptr(kInitN);
+        std::vector<uint32_t> clen(kInitN);
+        for (uint32_t i = 0; i < kInitN; ++i) {
+            cptr[i] = cats[i].data();
+            clen[i] = static_cast<uint32_t>(cats[i].size());
+        }
+        sextant_str_values cvals{cptr.data(), clen.data()};
+        const void* fvals[2] = {years.data(), &cvals};
+        const uint8_t* fnulls[2] = {year_nulls.data(), nullptr};
+        std::vector<uint64_t> offs;
+        std::vector<uint8_t> pdata;
+        pack_payloads(std::vector<std::string>(payloads.begin(),
+                                               payloads.begin() + kInitN),
+                      offs, pdata);
+        ASSERT_EQ(sextant_build_push_validity(
+                      b, all_vecs.data(), kInitN, fvals, fnulls,
+                      offs.data(), pdata.data(), err, sizeof(err)), 0) << err;
+        ASSERT_EQ(sextant_build_finish(b, path.c_str(), err, sizeof(err)), 0)
+            << err;
+    }
+
+    void* idx = sextant_open_index_rw(path.c_str(), err, sizeof(err));
+    ASSERT_NE(idx, nullptr) << err;
+    EXPECT_EQ(sextant_index_has_payload(idx), 1);
+    EXPECT_EQ(sextant_index_filter_col_count(idx), 2u);
+
+    // Filtered-only insert must reject a payload-bearing tree.
+    {
+        std::vector<const char*> cptr(kAddN);
+        std::vector<uint32_t> clen(kAddN);
+        for (uint32_t i = 0; i < kAddN; ++i) {
+            cptr[i] = cats[kInitN + i].data();
+            clen[i] = static_cast<uint32_t>(cats[kInitN + i].size());
+        }
+        sextant_str_values cvals{cptr.data(), clen.data()};
+        const void* fvals[2] = {years.data() + kInitN, &cvals};
+        const uint8_t* fnulls[2] = {year_nulls.data() + kInitN, nullptr};
+        EXPECT_LT(sextant_insert_batch_filtered(
+                      idx, all_vecs.data() + static_cast<size_t>(kInitN) * kDim,
+                      kAddN, fvals, fnulls, err, sizeof(err)), 0);
+
+        // Insert with non-zero starting offset slice in payload_data.
+        std::vector<uint64_t> offs;
+        std::vector<uint8_t> pdata;
+        pack_payloads(std::vector<std::string>(payloads.begin() + kInitN,
+                                               payloads.end()),
+                      offs, pdata);
+        const uint64_t prefix = 16;
+        std::vector<uint8_t> padded(prefix, 0xCC);
+        padded.insert(padded.end(), pdata.begin(), pdata.end());
+        for (auto& o : offs) o += prefix;
+
+        ASSERT_EQ(sextant_insert_batch_payload(
+                      idx, all_vecs.data() + static_cast<size_t>(kInitN) * kDim,
+                      kAddN, fvals, fnulls, offs.data(), padded.data(),
+                      err, sizeof(err)), 0) << err;
+    }
+    EXPECT_EQ(sextant_index_count(idx), static_cast<uint64_t>(kInitN + kAddN));
+
+    // Out-of-range filtered search finds inserted rows + payloads match.
+    auto check_self_filtered = [&](void* h, uint32_t r) {
+        sextant_search_opts sopts = sextant_default_search_opts();
+        sopts.k = 10;
+        sopts.exhaustive = 1;
+        sopts.rerank = 1;
+        sopts.int8_scan = 0;
+        sextant_predicate p{};
+        p.column = "category";
+        p.op = SEXTANT_PRED_EQ;
+        p.str_value = cats[r].c_str();
+        std::vector<uint64_t> ids(10);
+        std::vector<float> dists(10);
+        int32_t got = sextant_search_filtered(
+            h, all_vecs.data() + static_cast<size_t>(r) * kDim, &sopts,
+            &p, 1, ids.data(), dists.data(), 10, err, sizeof(err));
+        ASSERT_GT(got, 0) << "row " << r << " err=" << err;
+        EXPECT_NE(std::find(ids.begin(), ids.begin() + got, r),
+                  ids.begin() + got) << "row " << r << " missing from search";
+    };
+    for (uint32_t r = kInitN; r < kInitN + kAddN; r += 7) {
+        check_self_filtered(idx, r);
+        std::string got;
+        ASSERT_EQ(fetch_payload_str(idx, r, got, err, sizeof(err)),
+                  static_cast<int64_t>(payloads[r].size())) << err;
+        EXPECT_EQ(got, payloads[r]);
+    }
+
+    // Delete every even row, vacuum, reopen read-only, verify everything.
+    std::vector<uint64_t> del;
+    for (uint32_t r = 0; r < kInitN + kAddN; r += 2) del.push_back(r);
+    ASSERT_EQ(sextant_delete_batch(idx, del.data(),
+                                   static_cast<uint32_t>(del.size()),
+                                   err, sizeof(err)), 0) << err;
+    ASSERT_EQ(sextant_vacuum(idx, err, sizeof(err)), 0) << err;
+    sextant_close_index(idx);
+
+    void* ro = sextant_open_index(path.c_str(), 0, 0, err, sizeof(err));
+    ASSERT_NE(ro, nullptr) << err;
+    EXPECT_EQ(sextant_index_has_payload(ro), 1);
+    for (uint32_t r = 0; r < kInitN + kAddN; ++r) {
+        std::string got;
+        int64_t sz = fetch_payload_str(ro, r, got, err, sizeof(err));
+        if (r % 2 == 0) {
+            EXPECT_EQ(sz, -2) << "deleted row " << r;
+        } else {
+            ASSERT_EQ(sz, static_cast<int64_t>(payloads[r].size())) << err;
+            EXPECT_EQ(got, payloads[r]) << "survivor row " << r;
+            if (r >= kInitN && r % 7 == 1) check_self_filtered(ro, r);
+        }
+    }
+    sextant_close_index(ro);
+
+    auto fres = sextant::tree::fsck(path);
+    EXPECT_TRUE(fres.all_ok()) << fres.summary();
+    std::filesystem::remove(path);
+}
+
+// ---------------------------------------------------------------------------
+// Edge case: deleting EVERY row of a leaf frees its payload extent; a
+// subsequent insert into that empty leaf re-allocates a fresh payload extent.
+// ---------------------------------------------------------------------------
+
+TEST(CApiMutation, PayloadDeleteEntireLeafThenReinsert) {
+    constexpr uint32_t kInitN = 80;
+    std::vector<std::vector<float>> centers;
+    auto vecs = make_corpus(kInitN, 73, centers);
+
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              "capi_mut_payload_empty_leaf.tree").string();
+    std::filesystem::remove(path);
+    char err[512] = {0};
+
+    std::vector<std::string> truth(kInitN);
+    for (uint32_t i = 0; i < kInitN; ++i)
+        truth[i] = "leaf_test_payload_" + std::to_string(i);
+
+    {
+        sextant_build_opts bopts = sextant_default_build_opts();
+        bopts.quantizer = "local_scalar";
+        bopts.k_root = 2;
+        bopts.leaf_capacity = 40;
+        bopts.num_threads = 1;
+        void* b = sextant_build_begin(&bopts, kDim, nullptr, 0,
+                                      /*has_payload=*/1, err, sizeof(err));
+        ASSERT_NE(b, nullptr) << err;
+        std::vector<uint64_t> offs;
+        std::vector<uint8_t> pdata;
+        pack_payloads(truth, offs, pdata);
+        ASSERT_EQ(sextant_build_push(b, vecs.data(), kInitN, nullptr,
+                                     offs.data(), pdata.data(), err,
+                                     sizeof(err)), 0) << err;
+        ASSERT_EQ(sextant_build_finish(b, path.c_str(), err, sizeof(err)), 0)
+            << err;
+    }
+
+    // Identify all rows currently in leaf 0.
+    std::vector<uint64_t> leaf0_rows;
+    {
+        auto ro = IVFTreeIndex::open(path, 0, 1, 0, false);
+        ASSERT_NE(ro, nullptr);
+        for (auto rid : ro->debug_leaf_row_ids(0))
+            leaf0_rows.push_back(static_cast<uint64_t>(rid));
+    }
+    ASSERT_FALSE(leaf0_rows.empty());
+
+    void* idx = sextant_open_index_rw(path.c_str(), err, sizeof(err));
+    ASSERT_NE(idx, nullptr) << err;
+    ASSERT_EQ(sextant_delete_batch(idx, leaf0_rows.data(),
+                                   static_cast<uint32_t>(leaf0_rows.size()),
+                                   err, sizeof(err)), 0) << err;
+    {
+        auto fres = sextant::tree::fsck(path);
+        EXPECT_TRUE(fres.all_ok()) << fres.summary();
+    }
+
+    // Re-insert the same vectors (routing back into emptied leaf 0) with fresh
+    // unique row_ids (>= kInitN) and new payloads via C++ insert_batch.
+    sextant_close_index(idx);
+    idx = nullptr;
+    {
+        auto rw = IVFTreeIndex::open(path, 0, 1, 0, /*writable=*/true);
+        ASSERT_NE(rw, nullptr);
+        std::vector<float> re_vecs;
+        std::vector<std::string> re_blobs;
+        for (size_t i = 0; i < leaf0_rows.size(); ++i) {
+            const uint64_t orig = leaf0_rows[i];
+            re_vecs.insert(re_vecs.end(),
+                           vecs.begin() + static_cast<size_t>(orig) * kDim,
+                           vecs.begin() + static_cast<size_t>(orig + 1) * kDim);
+            re_blobs.push_back("reinserted_" + std::to_string(i));
+        }
+        std::vector<IVFTreeIndex::InsertPoint> pts;
+        pts.reserve(leaf0_rows.size());
+        for (size_t i = 0; i < leaf0_rows.size(); ++i) {
+            pts.push_back({re_vecs.data() + i * kDim,
+                           static_cast<sextant::RowId>(kInitN + i)});
+        }
+        std::vector<uint64_t> offs;
+        std::vector<uint8_t> pdata;
+        pack_payloads(re_blobs, offs, pdata);
+        rw->insert_batch(pts, {}, offs.data(), pdata.data());
+
+        // Verify re-inserted payloads, deleted rows, and surviving rows.
+        for (size_t i = 0; i < leaf0_rows.size(); ++i) {
+            std::vector<uint8_t> got;
+            ASSERT_TRUE(rw->fetch_row_payload(
+                static_cast<sextant::RowId>(kInitN + i), got));
+            EXPECT_EQ(std::string(got.begin(), got.end()), re_blobs[i]);
+            ASSERT_FALSE(rw->fetch_row_payload(
+                static_cast<sextant::RowId>(leaf0_rows[i]), got));
+        }
+    }
+
+    // Reopen through C ABI read-only and verify survivors + re-inserted + deleted.
+    void* ro = sextant_open_index(path.c_str(), 0, 0, err, sizeof(err));
+    ASSERT_NE(ro, nullptr) << err;
+    std::unordered_set<uint64_t> del_set(leaf0_rows.begin(), leaf0_rows.end());
+    for (uint32_t r = 0; r < kInitN; ++r) {
+        std::string got;
+        int64_t sz = fetch_payload_str(ro, r, got, err, sizeof(err));
+        if (del_set.count(r)) {
+            EXPECT_EQ(sz, -2);
+        } else {
+            EXPECT_EQ(sz, static_cast<int64_t>(truth[r].size()));
+            EXPECT_EQ(got, truth[r]);
+        }
+    }
+    for (size_t i = 0; i < leaf0_rows.size(); ++i) {
+        std::string got;
+        const std::string expect = "reinserted_" + std::to_string(i);
+        EXPECT_EQ(fetch_payload_str(ro, kInitN + i, got, err, sizeof(err)),
+                  static_cast<int64_t>(expect.size()));
+        EXPECT_EQ(got, expect);
+    }
+    sextant_close_index(ro);
+
+    auto fres = sextant::tree::fsck(path);
+    EXPECT_TRUE(fres.all_ok()) << fres.summary();
+    std::filesystem::remove(path);
 }
