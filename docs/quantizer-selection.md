@@ -14,7 +14,6 @@ splits and rebalances re-derive their quantizer naturally.
 | quantizer | bytes/vec | ceiling recall@10 | notes |
 |---|---|---|---|
 | `local_scalar` (default) | ~770 B (4-bit + bias + id) | 0.948 | Per-leaf σ-ruler. Best recall-per-byte on embedding corpora; dual-SDOT scan kernel (3.5× f32). Scales: ceiling *improves* with corpus size (0.938→0.948 over 9.3× data). |
-| `local_pq` | 24–48 B + id | (bytes-axis rows, unmeasured) | Per-leaf residual codebooks. Choose when footprint dominates and shortlists are re-scored exactly by the caller (`exact_rerank_base`) — containment is what it sells, not ranking precision. |
 
 Use a local quantizer when: the corpus may drift, appends/updates are
 expected, or you simply want the default that does not depend on a training
@@ -41,9 +40,9 @@ opens source files). What you must consider:
      baseline; fastest build, no codebook; ceiling decays with size
      (0.963 @100K → 0.928 @933K on dbpedia).
    - `scalar_lloydmax` — global Lloyd-Max per-dim; same caveats.
-   - `pq` / `anisotropic-pq` — sub-space codebooks; for tiny byte budgets
-     (32–96 B/vec) where the LUT scan shape is wanted.
-   - `prq` — additive residual refinement of pq.
+   - `pq` — global k-means sub-space codebooks with a LUT scan; the
+     FastScan baseline, and the only family below 384 B/vec (24–96 B/vec).
+     Never measured against the scalar families at 384 B/vec.
 
 ## Precision tiers for rerank (all quantizers)
 
@@ -55,3 +54,16 @@ set by what re-scores the shortlist:
 | decoded codes | 0 | = scan ceiling (0.948 @ local_scalar-4b) | default |
 | 8-bit rerank codes (m=3.9σ) | ~1.5 KB | 0.997 | beats fp16 (0.992) at half the bytes; bias must be f32/scaled-u16 (fp16 bias costs ~2.4pp) |
 | caller corpus (`exact_rerank_base`) | 0 in-tree | 1.000 (containment-bound) | the engine gathers your f32 vectors by row_id; the index/compressed-store contract |
+
+## Removed families
+
+`prq`, `anisotropic_pq` and `local_pq` were deleted on 2026-12-19 (tag
+`pq-families-eol` holds the last revision with them). Why, in one line each:
+
+- `prq`: no recall gain over `pq` on L2 (−0.0001 on msmarco) for a 3–8 % QPS
+  cost, and not idempotent under re-encode, so it cannot live in a codes-only
+  tree (`quantization-base.md` C.0, P4).
+- `anisotropic_pq`: dead end (`quantization-base.md` §F).
+- `local_pq`: recall decays under codes-only rebuild (0.845 → 0.786, gate 0b).
+
+Trees built with them no longer open; rebuild with another family.

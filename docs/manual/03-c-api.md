@@ -41,8 +41,8 @@ sextant_build_finish(b, "corpus.tree", err, sizeof err); /* frees builder */
 /* sextant_build_abort(b) — free without writing */
 ```
 
-`sextant_build_opts` fields: `quantizer` ("pq", "local_pq",
-"scalar_lloydmax", "scalar_uniform", "local_scalar"), `pq_m`, `k_root`,
+`sextant_build_opts` fields: `quantizer` ("local_scalar" (default),
+"scalar_shape", "scalar_lloydmax", "scalar_uniform", "pq"), `pq_m`, `k_root`,
 `leaf_capacity` (0 = 5000), `pca_dims`, `num_threads`, `metric`
 (SEXTANT_METRIC_L2SQ / _IP), `adaptive_probe_gap`, `plane_attach`
 (default on), `plane_rank` (0 = 128), `staging_bytes` (push-build spill

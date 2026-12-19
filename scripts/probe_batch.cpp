@@ -1,6 +1,6 @@
 // Probe: batch vs single per-query divergence under per-query probe
 // fractions (the PerQueryProbeFractionParity ARM failure). Mirrors the
-// test fixture (local_pq, 20k, dim 32) and prints per-query diffs.
+// test fixture (20k, dim 32) and prints per-query diffs.
 #include "tree/ivf_tree_index.hpp"
 #include "fbin_source.hpp"
 

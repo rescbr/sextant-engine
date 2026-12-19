@@ -65,17 +65,5 @@ TEST(RefitGuard, LocalScalarAllowsOriginals) {
     EXPECT_NO_THROW(env.coder->flush_leaf(in, env.leaf.data()));
 }
 
-TEST(RefitGuard, LocalPqFailsOnReconstructions) {
-    CoderEnv env("local_pq");
-    auto in = make_input(env, /*from_recons=*/true, /*anchor=*/nullptr);
-    EXPECT_THROW(env.coder->flush_leaf(in, env.leaf.data()), std::runtime_error);
-}
-
-TEST(RefitGuard, LocalPqAllowsOriginals) {
-    CoderEnv env("local_pq");
-    auto in = make_input(env, /*from_recons=*/false, /*anchor=*/nullptr);
-    EXPECT_NO_THROW(env.coder->flush_leaf(in, env.leaf.data()));
-}
-
 }  // namespace
 }  // namespace sextant::tree

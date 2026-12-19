@@ -1,10 +1,8 @@
 #pragma once
 
 /// @file global_pq_coder.hpp
-/// LeafCoder for the global-codebook PQ families: "pq",
-/// "anisotropic_pq"/"anisotropic-pq", and "prq". They differ only in
-/// trainer/encoder selection; the FastScan leaf layout and search path are
-/// identical.
+/// LeafCoder for the "pq" family: one global k-means codebook, FastScan
+/// leaf layout.
 
 #include "../leaf_coder.hpp"
 #include "quant/pq_quantizer.hpp"
@@ -16,14 +14,9 @@ namespace sextant::tree {
 
 class GlobalPqCoder final : public LeafCoder {
 public:
-    enum class Kind : uint8_t { Plain, Anisotropic, Prq };
-
-    /// `params` must already carry the resolved m4 / pq_bits / metric and,
-    /// for prq, the (clamped) nsplits + beam size.
-    GlobalPqCoder(Kind kind, const CoderParams& params);
+    /// `params` must already carry the resolved m4 / pq_bits / metric.
+    GlobalPqCoder(const CoderParams& params);
     ~GlobalPqCoder() override;
-
-    Kind kind() const { return kind_; }
 
     // --- LeafCoder ---
     LeafState leaf_state() const override { return LeafState::Coded; }
@@ -31,10 +24,6 @@ public:
     std::string family_name() const override;
     MetricKind metric() const override;
     const PqQuantizer* pq_quantizer() const override;
-    uint32_t prq_nsplits() const override {
-        return kind_ == Kind::Prq ? params_.prq_nsplits : 0;
-    }
-
     LeafGeometry geometry(const TreeLeafHeader* h) const override;
     uint64_t extent_bytes(uint32_t count, uint32_t summary_size,
                           uint64_t filter_cols_bytes) const override;
@@ -75,7 +64,6 @@ public:
 
 private:
     struct Setup;
-    Kind kind_;
     CoderParams params_;
     std::unique_ptr<PqQuantizer> quantizer_;
 };

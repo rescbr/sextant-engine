@@ -247,8 +247,6 @@ subdir('src/io')
 
 engine_sources = [
     'src/quant/pq_quantizer.cpp',
-    'src/quant/anisotropic_pq_quantizer.cpp',
-    'src/quant/product_residual_quantizer.cpp',
     'src/quant/scalar_lloydmax_quantizer.cpp',
     'src/quant/moment_accumulator.cpp',
     'src/quant/histogram_accumulator.cpp',
@@ -272,7 +270,6 @@ engine_sources = [
     'src/tree/batch_scheduler.cpp',
     'src/tree/coders/coder_factory.cpp',
     'src/tree/coders/global_pq_coder.cpp',
-    'src/tree/coders/local_pq_coder.cpp',
     'src/tree/coders/scalar_lm_coder.cpp',
     'src/tree/coders/local_scalar_bind.cpp',
     'src/tree/coders/local_scalar_coder.cpp',

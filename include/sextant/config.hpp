@@ -155,46 +155,10 @@ struct BuildConfig {
     /// One-time build-time cost.
     bool pq_anisotropy = false;
 
-    /// Use ScaNN-style anisotropic PQ (AnisotropicPqQuantizer subclass). When
-    /// true, Builder constructs AnisotropicPqQuantizer instead of PqQuantizer.
-    /// The subclass overrides train() with ScaNN's anisotropic Lloyd's
-    /// algorithm; all hot-path methods are inherited unchanged from PqQuantizer.
-    /// See docs/plans/metric_per_tier_plan.md Phase 2.
-    bool anisotropic_pq = false;
-
-    /// Quantizer type for the IVF-scan codebook: "pq" (default, standard
-    /// k-means), "anisotropic-pq" (ScaNN-style), or "prq" (Product Residual
-    /// Quantization — additive-residual variant of PQ; see
-    /// quant/product_residual_quantizer.hpp). Drives the 3-way dispatch in
-    /// build_ivf_scan. "anisotropic-pq" sets anisotropic_pq=true for back-compat.
+    /// Quantizer family for the tree codes: "pq" (this struct's default;
+    /// the CLI and the C ABI pass "local_scalar"), "scalar_shape",
+    /// "scalar_lloydmax", "scalar_uniform", "local_scalar".
     std::string quantizer_type = "pq";
-
-    /// PRQ nsplits (number of contiguous sub-spaces) for the IVF-scan codebook.
-    /// 0 = auto (dim/32 → sub_dim=32 per the plan). Only meaningful with
-    /// quantizer_type="prq". Must divide both `dim` and `m4`.
-    uint32_t prq_nsplits = 0;
-
-    /// PRQ beam size for encoding (1 = greedy, >1 = beam search).
-    /// Higher = better quality, slower encode. Only meaningful with
-    /// quantizer_type="prq".
-    uint32_t prq_beam_size = 1;
-
-    /// PRQ encoding mode: "greedy" (default), "beam", or "icm".
-    /// ICM uses on-the-fly coordinate descent + ILS perturbation.
-    std::string prq_encode_mode = "greedy";
-
-    /// PRQ ICM iterations (sweeps per ILS cycle). Default 4.
-    uint32_t prq_icm_iters = 4;
-
-    /// PRQ ILS iterations (perturb + ICM + accept cycles). Default 4.
-    uint32_t prq_ils_iters = 4;
-
-    /// PRQ ILS perturbation count (codes to randomize per cycle). Default 4.
-    uint32_t prq_ils_perturb = 4;
-
-    /// LSQ training iterations (alternating codebook update + ICM re-encode).
-    /// 0 = progressive k-means only (default). ~25 for full LSQ training.
-    uint32_t prq_lsq_train_iters = 0;
 
     /// OPQ (PCA rotation). When true, a d×d PCA rotation is learned from the
     /// training-sample covariance and applied to vectors before PQ encoding
@@ -642,20 +606,9 @@ struct ResolvedParams {
     uint32_t early_exit_patience = 0;  ///< Search early-exit: terminate after N stalled pops post-convergence (0 = disabled; set by resolve_params when recall_target is set)
     bool pq_anisotropy = false;  ///< PQ covariance-based anisotropic codebook training. Threaded into PqQuantizer::train.
     bool pq_opq = false;          ///< OPQ PCA rotation. Threaded into PqQuantizer::train.
-    bool anisotropic_pq = false;  ///< Use AnisotropicPqQuantizer (ScaNN-style training).
 
-    /// Quantizer type for the IVF-scan codebook ("pq" / "anisotropic-pq" / "prq").
-    /// Persisted to the scan manifest; read back to reconstruct the right
-    /// quantizer subclass at index-open.
+    /// Quantizer family. Persisted; read back to construct the coder at open.
     std::string quantizer_type = "pq";
-    /// PRQ nsplits (sub-space count). 0 = auto (dim/32). Persisted to the manifest.
-    uint32_t prq_nsplits = 0;
-    uint32_t prq_beam_size = 1;
-    std::string prq_encode_mode = "greedy";
-    uint32_t prq_icm_iters = 4;
-    uint32_t prq_ils_iters = 4;
-    uint32_t prq_ils_perturb = 4;
-    uint32_t prq_lsq_train_iters = 0;
 
     /// Merged-graph build path (vs the default IVF-list-scan + 4-bit PQ
     /// FastScan). Persisted so the search dispatcher can route correctly on
@@ -697,7 +650,7 @@ struct ResolvedParams {
 // kParamsVersion bump dance this format requires per field.
 // ---------------------------------------------------------------------------
 inline constexpr uint32_t kParamsMagic = 0x5350524D;  // 'SPRM'
-inline constexpr uint16_t kParamsVersion = 1;
+inline constexpr uint16_t kParamsVersion = 2;
 
 inline void serialize_params(const ResolvedParams& p,
                              std::vector<uint8_t>& out) {
@@ -737,12 +690,8 @@ inline void serialize_params(const ResolvedParams& p,
     put_f32(p.median_lid);              put_u16(p.n_entry_points);
     put_u16(p.n_search_entry_points);   put_f32(p.target_recall);
     put_u32(p.early_exit_patience);     put_u8(p.pq_anisotropy ? 1 : 0);
-    put_u8(p.pq_opq ? 1 : 0);           put_u8(p.anisotropic_pq ? 1 : 0);
+    put_u8(p.pq_opq ? 1 : 0);
     put_str(p.quantizer_type);
-    put_u32(p.prq_nsplits);             put_u32(p.prq_beam_size);
-    put_str(p.prq_encode_mode);
-    put_u32(p.prq_icm_iters);           put_u32(p.prq_ils_iters);
-    put_u32(p.prq_ils_perturb);         put_u32(p.prq_lsq_train_iters);
     put_u8(p.merged_graph ? 1 : 0);     put_u16(p.pq4_m);
     put_u8(p.scan_pq_bits);             put_f32(p.partition_balance_factor);
 }
@@ -799,13 +748,7 @@ inline bool deserialize_params(const uint8_t* data, size_t len,
     out.pq_anisotropy = u8 != 0;
     if (!take(&u8, 1)) return false;
     out.pq_opq = u8 != 0;
-    if (!take(&u8, 1)) return false;
-    out.anisotropic_pq = u8 != 0;
-    if (!take_str(out.quantizer_type) || !take(&out.prq_nsplits, 4) ||
-        !take(&out.prq_beam_size, 4) || !take_str(out.prq_encode_mode) ||
-        !take(&out.prq_icm_iters, 4) || !take(&out.prq_ils_iters, 4) ||
-        !take(&out.prq_ils_perturb, 4) || !take(&out.prq_lsq_train_iters, 4))
-        return false;
+    if (!take_str(out.quantizer_type)) return false;
     if (!take(&u8, 1)) return false;
     out.merged_graph = u8 != 0;
     if (!take(&out.pq4_m, 2) || !take(&u8, 1)) return false;

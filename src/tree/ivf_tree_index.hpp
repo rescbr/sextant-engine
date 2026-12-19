@@ -20,7 +20,7 @@
 /// contract. All bytes come in through `sextant::io` into engine-owned
 /// buffers (resident: routing nodes + leaf header pages + plane header;
 /// pooled: leaf extents and plane blocks).
-/// Quantizer-agnostic: supports PQ (4/8-bit) and PRQ (4-bit).
+/// Quantizer-agnostic: supports PQ (4/8-bit).
 
 #include "io/engine.hpp"
 #include "tree/page_allocator.hpp"
@@ -140,7 +140,7 @@ public:
         float probe_fraction = 0.0f;   // corpus-fraction probe budget to bake
                                        // into the manifest (0 = scaled default:
                                        // min(0.5, 500K vecs/query ÷ n))
-        ResolvedParams params;         // PQ/PRQ config
+        ResolvedParams params;         // quantizer config
         float adaptive_probe_gap = 0.0f;  // geometric gap pruning (0=off default;
                                           // see ResolvedParams note — 1.5 silently
                                           // destroyed recall on noise-heavy data)
@@ -161,7 +161,7 @@ public:
         // GRID over from a previous-generation tree instead of fitting it on
         // this build's (reconstruction) input — global families copy the
         // previous global state; local families reuse the closest previous
-        // leaf's lo/steps (local_scalar) or centroid+codebook (local_pq).
+        // leaf's lo/steps (local_scalar).
         // Clustering, PCA and codes are still computed from the input.
         std::string anchor_quantizers_path;
         // Opened previous tree (owned by the caller; must outlive the build).
@@ -621,15 +621,11 @@ public:
     /// Read from the manifest; read-only-handle safe.
     bool has_payload() const { return manifest_.schema.has_payload; }
 
-    /// Safe metric accessor: works even when quantizer_ is null (local_pq).
+    /// Safe metric accessor: works even when the coder carries no global
+    /// quantizer (local families).
     /// Uses the manifest's metric field (stored for all trees).
     MetricKind metric() const {
         return static_cast<MetricKind>(manifest_.metric);
-    }
-
-    /// True when this index uses per-leaf codebooks (no global codebook).
-    bool is_local_pq() const {
-        return coder_ && coder_->leaf_state() == LeafState::CodedLocal;
     }
 
     /// Global cardinality table (Phase D). Empty when no filter columns were

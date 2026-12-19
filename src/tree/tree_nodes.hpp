@@ -9,9 +9,8 @@
 /// (at codebook_page in the superblock).
 ///
 /// ## Quantizer support
-/// The tree supports PQ (4-bit/8-bit) and PRQ (4-bit). The leaf format is
-/// the same for both — the manifest's quantizer_type / m4 / scan_pq_bits /
-/// prq_nsplits fields tell the search path how to interpret the codes and
+/// The tree supports PQ (4-bit/8-bit). The manifest's quantizer_type / m4 /
+/// scan_pq_bits fields tell the search path how to interpret the codes and
 /// rebuild the codebook.
 ///
 /// ## Internal node layout (multi-page extent)
@@ -272,127 +271,23 @@ inline uint64_t leaf_extent_pages(uint64_t count, uint16_t m4, uint8_t pq_bits,
          kPageSize - 1) / kPageSize);
 }
 
-// ===========================================================================
-// Per-leaf residual PQ layout (LocalPqTreeIndex)
-// ===========================================================================
-
+/// Leaf state stored in the leaf header.
 /// Leaf state for per-leaf residual PQ trees.
 enum class LeafState : uint8_t {
     /// Coded against a global codebook. Used by IVFTreeIndex.
     Coded = 0,
     /// Accumulating raw FP32 vectors (count < n_train). Searched by brute force.
     Accumulating = 1,
-    /// Coded with a local per-leaf codebook + FP32 centroid. Searched via
-    /// FastScan with a per-leaf LUT built from query_residual = query - centroid.
-    CodedLocal = 2,
+    // 2 was CodedLocal (per-leaf residual codebook); that family was
+    // removed, the value stays reserved so 3 keeps its meaning on disk.
+    // clang-format off
     /// Scalar-coded with per-leaf uniform levels: level_d(c) = lo_d +
     /// step_d·c (fp16 lo/steps stored in the leaf). Arithmetic scan with a
     /// per-leaf query transform; layout [header][summary][lo][steps]
     /// [codes][ip_biases?][row_ids][filters].
     CodedLocalScalar = 3,
+    // clang-format on
 };
-
-/// Local-PQ codebook size in bytes: m4 × K × sub_dim × 4.
-/// For PQ4 (K=16, dim=768, m4=192, sub_dim=4): 192 × 16 × 4 × 4 = 49152 bytes.
-inline uint64_t local_codebook_bytes(uint16_t m4, uint16_t dim, uint8_t pq_bits) {
-    const uint32_t K = (pq_bits == 4) ? 16 : 256;
-    const uint32_t sub_dim = dim / m4;
-    return static_cast<uint64_t>(m4) * K * sub_dim * sizeof(float);
-}
-
-/// FP32 centroid size in bytes: dim × 4.
-inline uint64_t local_centroid_bytes(uint16_t dim) {
-    return static_cast<uint64_t>(dim) * sizeof(float);
-}
-
-/// Byte offset of the FP32 centroid in a CodedLocal leaf.
-/// Layout: [header][summary]→[centroid]. Aligned to 16 for NEON.
-inline uint64_t local_centroid_offset(uint32_t summary_size) {
-    constexpr uint64_t align = 16;
-    const uint64_t raw = sizeof(TreeLeafHeader) + summary_size;
-    return (raw + align - 1) & ~(align - 1);
-}
-
-/// Byte offset of the local codebook in a CodedLocal leaf.
-/// Right after the FP32 centroid. Aligned to 16.
-inline uint64_t local_codebook_offset(uint32_t summary_size, uint16_t dim) {
-    constexpr uint64_t align = 16;
-    const uint64_t raw = local_centroid_offset(summary_size) + local_centroid_bytes(dim);
-    return (raw + align - 1) & ~(align - 1);
-}
-
-/// Byte offset of the first FastScan code block in a CodedLocal leaf.
-/// Right after the codebook. Aligned to 8.
-inline uint64_t local_codes_offset(uint32_t summary_size, uint16_t dim,
-                                    uint16_t m4, uint8_t pq_bits) {
-    constexpr uint64_t align = 8;
-    const uint64_t raw = local_codebook_offset(summary_size, dim) +
-                         local_codebook_bytes(m4, dim, pq_bits);
-    return (raw + align - 1) & ~(align - 1);
-}
-
-/// Byte offset of the row_ids array in a CodedLocal leaf.
-inline uint64_t local_rowids_offset(uint32_t summary_size, uint16_t dim,
-                                     uint16_t m4, uint8_t pq_bits,
-                                     uint64_t n_blocks, uint32_t block_bytes) {
-    return local_codes_offset(summary_size, dim, m4, pq_bits) +
-           n_blocks * block_bytes;
-}
-
-/// Total byte size of a CodedLocal leaf extent.
-inline uint64_t local_coded_extent_bytes(uint64_t count, uint16_t dim,
-                                          uint16_t m4, uint8_t pq_bits,
-                                          uint32_t summary_size,
-                                          uint64_t filter_cols_bytes = 0) {
-    const uint32_t cpb = (pq_bits == 4) ? 32 : 16;
-    const uint32_t block_bytes = m4 * 16;
-    const uint32_t n_blocks = (count + cpb - 1) / cpb;
-    const uint64_t codes = static_cast<uint64_t>(n_blocks) * block_bytes;
-    const uint64_t rowids = count * sizeof(RowId);
-    return local_codes_offset(summary_size, dim, m4, pq_bits) +
-           codes + rowids + filter_cols_bytes;
-}
-
-/// Pages needed for a CodedLocal leaf.
-inline uint64_t local_coded_extent_pages(uint64_t count, uint16_t dim,
-                                          uint16_t m4, uint8_t pq_bits,
-                                          uint32_t summary_size,
-                                          uint64_t filter_cols_bytes = 0) {
-    return (local_coded_extent_bytes(count, dim, m4, pq_bits,
-                                     summary_size, filter_cols_bytes) +
-            kPageSize - 1) / kPageSize;
-}
-
-/// Byte offset of raw FP32 vectors in an Accumulating leaf.
-/// Layout: [header][summary]→[raw vectors]. Aligned to 16 for NEON.
-inline uint64_t accum_vectors_offset(uint32_t summary_size) {
-    constexpr uint64_t align = 16;
-    const uint64_t raw = sizeof(TreeLeafHeader) + summary_size;
-    return (raw + align - 1) & ~(align - 1);
-}
-
-/// Byte offset of row_ids in an Accumulating leaf.
-inline uint64_t accum_rowids_offset(uint32_t summary_size, uint16_t dim,
-                                     uint64_t count) {
-    return accum_vectors_offset(summary_size) + count * dim * sizeof(float);
-}
-
-/// Total byte size of an Accumulating leaf extent.
-inline uint64_t accum_extent_bytes(uint64_t count, uint16_t dim,
-                                    uint32_t summary_size,
-                                    uint64_t filter_cols_bytes = 0) {
-    return accum_rowids_offset(summary_size, dim, count) +
-           count * sizeof(RowId) + filter_cols_bytes;
-}
-
-/// Pages needed for an Accumulating leaf.
-inline uint64_t accum_extent_pages(uint64_t count, uint16_t dim,
-                                    uint32_t summary_size,
-                                    uint64_t filter_cols_bytes = 0) {
-    return (accum_extent_bytes(count, dim, summary_size, filter_cols_bytes) +
-            kPageSize - 1) / kPageSize;
-}
-
 // ===========================================================================
 // Leaf extent table (indirection for mutable leaf extents)
 // ===========================================================================

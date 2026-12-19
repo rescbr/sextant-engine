@@ -48,9 +48,10 @@ eigendecomposition. Plane rank 128 default. The exact basis captures
 - `--legacy-sketch-pca`: cheap builds where basis quality is not
   critical.
 - An 8-bit rerank tier is a future option, not shipped.
-- Other quantizer families (`pq`, `local_pq`, `scalar_lloydmax`,
-  `scalar_uniform`, `prq`, `anisotropic_pq`) remain available via
-  `--quantizer` / `sextant_build_opts.quantizer` for experiments.
-- `prq` is not idempotent under re-encode (`encode(decode(c)) != c`), so a
-  codes-only rebuild cannot reproduce its codes; do not use it where vectors
-  exist only as codes.
+- Other quantizer families (`scalar_shape`, `scalar_uniform`,
+  `scalar_lloydmax`, `pq`) remain available via `--quantizer` /
+  `sextant_build_opts.quantizer`. Each one's role is listed in
+  [docs/quantizer-selection.md](../quantizer-selection.md).
+- `prq`, `anisotropic_pq` and `local_pq` were removed on 2026-12-19. Trees
+  built with them no longer open; rebuild with another family. The last
+  revision that supports them is the tag `pq-families-eol`.

@@ -3,6 +3,12 @@
 **Hardware:** c4a-standard-8-lssd (ARM SVE2, NVMe RAID0)
 **Date:** 2026-08-05
 
+> **Status (2026-12-19): historical record.** "PQ4 is the default
+> quantizer" below was true in August. The default since 2026-12-04 is
+> `local_scalar` + exact PCA basis (`quantization-base.md` §C.0). `prq` was
+> removed from the engine on 2026-12-19; this document is the measurement
+> that justified it.
+
 ## Full results: arxiv_nomic (1.34M, 768d, n_probe=8)
 
 | Quant | m | subdim | recall@10 | QPS | B/vec |

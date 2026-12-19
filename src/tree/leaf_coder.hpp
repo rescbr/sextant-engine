@@ -55,8 +55,7 @@ namespace sextant::tree {
 /// (brute-force-filtered support, delete_batch support). NOT a dispatch
 /// mechanism — the virtuals below are.
 enum class CoderFamily : uint8_t {
-    GlobalPq,     // pq / anisotropic_pq / prq
-    LocalPq,      // local_pq
+    GlobalPq,     // pq
     ScalarLm,     // scalar_lloydmax / scalar_uniform / scalar_shape
     LocalScalar,  // local_scalar
 };
@@ -203,16 +202,7 @@ struct CoderParams {
     MetricKind metric = MetricKind::L2Sq;
     bool has_ip_bias = false;    // scalar families + InnerProduct
     bool bias_is_normsq = false; // scalar families, L2: bias holds ||x|^2
-    uint32_t prq_nsplits = 0;    // prq only
     uint8_t scan_i8_mode = 0;    // scalar scan kernel selection (0/1/2)
-    uint32_t prq_beam_size = 1;  // prq only (build)
-    // PRQ encode strategy (build): greedy / beam / icm + ICM/ILS/LSQ
-    // counts. Threaded from ResolvedParams (CLI --prq-* flags).
-    std::string prq_encode_mode = "greedy";
-    uint32_t prq_icm_iters = 4;
-    uint32_t prq_ils_iters = 4;
-    uint32_t prq_ils_perturb = 4;
-    uint32_t prq_lsq_train_iters = 0;
     /// summary_size is not needed by coders (it rides on the leaf header).
 };
 
@@ -229,9 +219,6 @@ public:
     virtual bool has_global_state() const { return true; }
     /// Global PqQuantizer view (global families) or nullptr (local/scalar).
     virtual const PqQuantizer* pq_quantizer() const { return nullptr; }
-    /// Effective prq nsplits (prq only; 0 otherwise) — recorded in the
-    /// manifest at build time.
-    virtual uint32_t prq_nsplits() const { return 0; }
     /// True when this family's leaves carry the per-vector fp16 IP bias
     /// region (scalar families under InnerProduct).
     virtual bool leaf_has_ip_bias() const { return false; }

@@ -1599,7 +1599,7 @@ std::vector<Candidate> IVFTreeIndex::search(const float* query, uint32_t k,
                         ? -simd::dot_f32(query, v, manifest_.dim)
                         : simd::l2sq_f32(query, v, manifest_.dim);
             } else {
-                // Per-leaf coder families (local_scalar / local_pq) keep
+                // Per-leaf coder families (local_scalar) keep
                 // per-leaf state in the setup: bind each survivor's leaf
                 // before reranking it (the scan loop bound only the leaves
                 // IT touched, and the parallel path binds worker-PRIVATE

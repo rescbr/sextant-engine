@@ -44,9 +44,7 @@ public:
     PqQuantizer(MetricKind metric, Dim dim, uint16_t m, uint8_t bits = 8,
                 uint64_t seed = 0xC0DE1234ULL);
 
-    /// Virtual destructor: PqQuantizer is held via unique_ptr<PqQuantizer> and
-    /// subclassed by AnisotropicPqQuantizer. Without this, deleting through the
-    /// base pointer would be UB.
+    /// Virtual destructor: PqQuantizer is held via unique_ptr<PqQuantizer>.
     virtual ~PqQuantizer() = default;
 
     /// Number of bytes per PQ code.
@@ -66,11 +64,8 @@ public:
     uint8_t bits() const { return bits_; }
 
     /// Train the codebook via batch k-means++ on a sample of vectors.
-    /// `samples` is `n × dim` float32, row-major. Virtual so AnisotropicPqQuantizer
-    /// can override with ScaNN's anisotropic Lloyd's algorithm; the hot-path
-    /// methods (lut_distance, batch4, code_distance) stay non-virtual —
-    /// VamanaCore calls them monomorphically through PqQuantizer&.
-    virtual void train(const float* samples, uint64_t n);
+    /// `samples` is `n × dim` float32, row-major.
+    void train(const float* samples, uint64_t n);
 
     /// Set the thread cap for the next train() call. 0 (default) means use
     /// std::thread::hardware_concurrency(). Call before train(). This prevents
@@ -134,9 +129,7 @@ public:
     bool has_rotation() const { return has_rotation_; }
 
     /// Encode a single vector into `code_out` (must be code_size() bytes).
-    /// Virtual so ProductResidualQuantizer can override with greedy beam-search
-    /// residual encoding; the PQ path stays monomorphic when held by value.
-    virtual void encode(const float* vec, uint8_t* code_out) const;
+    void encode(const float* vec, uint8_t* code_out) const;
 
     /// Build the symmetric cross-distance table (code-to-code).
     /// Called after train(). Stored internally.
@@ -144,9 +137,7 @@ public:
 
     /// Preprocess a query vector into a LUT for PQ distance estimation.
     /// `out` must hold lut_size() floats. Uses the configured `metric_`.
-    /// Virtual: ProductResidualQuantizer builds a structurally different LUT
-    /// (multiple codebook levels share one query sub-vector per split).
-    virtual void preprocess_query(const float* query, float* out) const;
+    void preprocess_query(const float* query, float* out) const;
 
     /// Preprocess a query into a LUT under an explicit metric, regardless of the
     /// configured `metric_`. Used by `Estimator::estimate_config` to measure
@@ -197,7 +188,7 @@ public:
     /// Requires `bits_ == 4` (K_ == 16). Throws on misuse.
     /// `a_num` is the compander knee (simd::quantize_lut_u4_compander):
     /// 255 = min-focused default (within-LUT ranking, global PQ);
-    /// 15 = whole-span affine (cross-LUT ranking, local_pq).
+    /// 15 = whole-span affine (exactly invertible: d_hat = raw/A + offset).
     void build_fastscan_lut4(const float* query,
                              uint8_t* lut4,
                              float* scale_out,
@@ -274,22 +265,17 @@ public:
     /// inverse (transpose) rotation is applied so the result is in the
     /// original input space. Used to reverse-map partition centroids (PQ
     /// codes) back to vector space for IVF routing.
-    /// Virtual: ProductResidualQuantizer decodes by summing M_sub centroids
-    /// per sub-space (additive residual reconstruction).
-    virtual void decode_code(const uint8_t* code, float* out) const;
+    void decode_code(const uint8_t* code, float* out) const;
 
     /// Serialize the quantizer state (codebook + params).
-    /// Virtual: ProductResidualQuantizer uses a distinct (magic-byte-tagged)
-    /// format to distinguish its additive codebook layout from PQ.
-    virtual void serialize(std::vector<uint8_t>& out) const;
+    void serialize(std::vector<uint8_t>& out) const;
 
     /// Deserialize from a buffer. Replaces current state.
-    virtual void deserialize(const uint8_t* in, size_t size);
+    void deserialize(const uint8_t* in, size_t size);
 
 protected:
-    // Members accessible to AnisotropicPqQuantizer (the subclass overriding
-    // train()). Kept non-public so external code can't mutate the codebook
-    // or bypass the training invariants.
+    // Kept non-public so external code can't mutate the codebook or bypass
+    // the training invariants.
     MetricKind metric_;
     Dim dim_;
     uint16_t m_;
@@ -339,7 +325,6 @@ protected:
 
     /// Populate `centroid_sqnorms_` from the trained codebook. Called at the
     /// end of train(); cheap (m*K tiny norm computations, ~12K at m=96).
-    /// Protected so AnisotropicPqQuantizer::train can call it after refining.
     void compute_centroid_sqnorms_();
 };
 

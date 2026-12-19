@@ -136,30 +136,7 @@ TEST_P(GlobalIdempotency, DecodeThenEncodeReproducesCodes) {
 
 INSTANTIATE_TEST_SUITE_P(QuantizerFamilies, GlobalIdempotency,
     ::testing::Values("scalar_shape", "scalar_lloydmax", "scalar_uniform",
-                      "pq", "anisotropic_pq"));
-
-// prq is a multi-level residual quantizer: decode sums the level codebooks,
-// while encode greedily re-derives one level at a time from the vector. The
-// greedy path from a decoded sum does not in general retrace the stored
-// levels, so prq is NOT code-idempotent (quantization-base P4 excludes it).
-// Pinned here: a re-encode from codes must copy the bytes of unmoved rows.
-TEST(ReencodeIdempotency, PrqIsKnownNotCodeIdempotent) {
-    Env env("prq", make_data());
-    std::vector<float> dec;
-    env.decode(env.leaf, dec);
-    const auto before = env.codes_of(env.leaf);
-    std::vector<uint8_t> after(env.cs());
-    uint32_t rows_differing = 0;
-    for (uint32_t i = 0; i < kCount; ++i) {
-        env.coder->encode(&dec[size_t(i) * kDim], after.data(), nullptr);
-        if (std::memcmp(&before[size_t(i) * env.cs()], after.data(), env.cs()) != 0)
-            ++rows_differing;
-    }
-    // If this ever reaches 0, prq became idempotent: move it into
-    // GlobalIdempotency and update quantization-base P4 / B.1.
-    EXPECT_GT(rows_differing, 0u);
-    EXPECT_LT(rows_differing, kCount);
-}
+                      "pq"));
 
 // Local families: decode -> fp16 staging -> flush_leaf anchored to own leaf.
 class LocalIdempotency : public ::testing::TestWithParam<const char*> {};
@@ -180,7 +157,7 @@ TEST_P(LocalIdempotency, Fp16StagedAnchoredReflushReproducesCodes) {
 }
 
 INSTANTIATE_TEST_SUITE_P(QuantizerFamilies, LocalIdempotency,
-    ::testing::Values("local_scalar", "local_pq"));
+    ::testing::Values("local_scalar"));
 
 // local_scalar: the fp32 decode re-encodes through encode_with_leaf too.
 TEST(ReencodeIdempotency, LocalScalarFp32Path) {

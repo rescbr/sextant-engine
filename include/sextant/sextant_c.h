@@ -28,8 +28,8 @@ extern "C" {
 #define SEXTANT_METRIC_IP 1
 
 typedef struct sextant_build_opts {
-    /// Quantizer family: "pq", "local_pq", "scalar_lloydmax",
-    /// "scalar_uniform", "local_scalar".
+    /// Quantizer family: "local_scalar" (default), "scalar_shape",
+    /// "scalar_lloydmax", "scalar_uniform", "pq".
     const char* quantizer;
     uint32_t pq_m;             ///< PQ subquantizers (0 = auto dim/4)
     uint32_t k_root;           ///< root branching (0 = auto)

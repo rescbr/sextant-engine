@@ -136,19 +136,17 @@ do not carry a grid id yet (cohorts, `quant-adaptation` §3).
   / step` above ≈ 1000, i.e. a mean hundreds of leaf-σ from zero) can flip.
   Global scalar families encode from fp32 at emission and are not exposed.
   Not yet checked on any other corpus, bit width or dimension.
-- `local_pq` idempotency has no argument behind it beyond "a centroid is its
-  own nearest neighbour, no flips observed at 1 M"; it passes the unit test
-  through the real `flush_leaf` path on synthetic data, but no 10 M `local_pq`
-  tree exists [0b]. `pq` and `anisotropic_pq` pass the unit test only.
-- `prq` violates P4 by construction (B.1). It has never been through a
-  rebuild-from-codes; any such path must copy unmoved codes.
+- `pq` idempotency passes the unit test only (no 10 M `pq` tree was ever
+  rebuilt from codes). The retired families: `local_pq` had no argument
+  beyond "a centroid is its own nearest neighbour" and decayed at 1 M [0b];
+  `prq` violated P4 by construction (B.1).
 - `scalar_lloydmax` refit gen 2 at 10 M; `local_scalar` anchored beyond one
   generation at 10 M; anchored-local **with membership carried** [0c].
 - A recall loss that *is* visible: at the 10 M operating point (0.98) refit
   cost 0.4 pp per first step; whether search metrics eventually follow the
   reconstruction error at 10 M is not measured (they do at 1 M by gen 3).
 - Re-encode against a **new** grid (not the anchored one): see D7.
-- behaviour of `pq`, `prq`, `anisotropic_pq` under anchoring (not run) [0b].
+- behaviour of `pq` under anchoring (not run) [0b].
 
 ---
 
@@ -199,6 +197,17 @@ the levels greedily, so `encode(decode(c)) != c` (39 of 300 rows on the unit
 fixture, B.1). A codes-only rebuild of a `prq` tree cannot re-encode rows
 from their reconstructions without churn, so `prq` stays an experiment-only
 family for as long as that encoder is its only one.
+
+**Removed 2026-12-19: `prq`, `anisotropic_pq`, `local_pq`.** None had a
+measured win in the codes-only regime: `prq` is `pq` plus a 3–8 % QPS tax on
+L2 [M, `quantizer-benchmark.md`] and breaks P4; `anisotropic_pq` is a dead
+end (§F); `local_pq` decays under rebuild (0.845 → 0.786) [M, 0b]. The
+families left are `local_scalar` (default), `scalar_shape`,
+`scalar_uniform`, `scalar_lloydmax` and `pq`. `pq` stays as the LUT-scan
+baseline and the only sub-384 B family; it has never been measured against
+the scalar families at 384 B. Tag `pq-families-eol` is the last revision
+with the removed families; trees built with them no longer open. Everything
+said about them above and in the gate documents is the record of why.
 
 Measured at 10 M, cold, f = 0.05 / 0.1 / 0.2 [M, 0c]:
 
@@ -422,7 +431,7 @@ and gates 0b–0d. Honest status: none of these has a number.
 5. ~~The 8-bit / 6-bit decoded ceiling on cohere10m~~ — 0.988 / 0.973 vs 0.933 at 4 bits (`quant-frontier.md`).
 6. Distribution of per-row 4-bit error: which rows/segments are "hard" and would an 8-bit tier for the hardest x % pay.
 7. Cost of carrying `(n, Σx, Σxxᵀ)` per segment (2.4 MB/leaf at 768-d) and whether Frequent Directions is needed.
-8. Behaviour of `pq` / `prq` / `anisotropic_pq` under anchoring; generality beyond Cohere (arxiv1m pending).
+8. Behaviour of `pq` under anchoring; generality beyond Cohere (arxiv1m pending).
 
 **Not found in the literature**
 9. Equal-bytes recall/MSE at 4 and 8 bits of two-segment piecewise-affine vs μ/A-law vs Lloyd-Max vs uniform on embedding marginals.

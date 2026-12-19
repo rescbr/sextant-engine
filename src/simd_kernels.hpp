@@ -1587,7 +1587,7 @@ inline void fastscan_block16(const uint8_t* code_block,
 //     hard ceiling.)
 //   - Offset (sum of per-segment mins) is dropped by the compander default
 //     — valid for argmin only; the affine variant exposes it via the
-//     builder for cross-LUT comparison (local_pq).
+//     builder.
 
 /// Single-block 4-bit FastScan kernel — 32 codes/block.
 ///
@@ -1860,11 +1860,10 @@ inline void quantize_lut_u8_scaled(const float* lut_f32,
 ///     measured worse there (pq4m192 recall .755 -> .483).
 ///
 ///   a_num = 15 — whole-span affine: coarser at the decisive end but
-///     exactly invertible (d_hat = raw/A + sum(seg_min)). Required when
-///     the consumer ranks ACROSS LUTs (local_pq: per-leaf LUTs feed one
-///     shared heap; saturated keys understate distances and the
-///     leaf-specific offset dominates cross-leaf ordering). Measured
-///     local_pq .800 vs .576.
+///     exactly invertible (d_hat = raw/A + sum(seg_min)). Required when the
+///     consumer ranks ACROSS LUTs with different offsets (saturated keys
+///     understate distances); measured .800 vs .576 on the retired per-leaf
+///     LUT family.
 ///
 /// Properties: K ≤ 16 (2^4); ONE scale across all segments; per-segment
 /// min subtracted; the kernel's u16 accumulators are safe up to per-lane

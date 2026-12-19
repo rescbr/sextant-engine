@@ -342,7 +342,6 @@ TEST(TreeManifest, RoundTrip) {
     m.uuid = generate_tree_uuid();
     m.scan_pq_bits = 4;
     m.quantizer_type = "pq";
-    m.prq_nsplits = 0;
     m.depth = 2;
     m.k_root = 128;
     m.leaf_capacity = 5000;

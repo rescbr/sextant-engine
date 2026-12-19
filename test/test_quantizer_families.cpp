@@ -3,7 +3,7 @@
 //
 // Motivation: three bugs found by hand that per-family coverage would have
 // caught mechanically — the LeafFilterLayout hardcoded global-PQ offsets
-// (wrong rowids for scalar/local filtered scans), LocalPqCoder::rerank's
+// (wrong rowids for scalar/local filtered scans), a since-removed family's rerank
 // fixed 64-byte code buffer (stack overflow for m4 > 128, i.e. the DEFAULT
 // m4 = dim/4 on dim > 512), and the signed-narrowing LUT saturation.
 //
@@ -216,17 +216,6 @@ void run_family(const FamilySpec& spec) {
 
 TEST(QuantizerFamilies, GlobalPq) {
     run_family({"pq", 0.55, true});
-}
-TEST(QuantizerFamilies, AnisotropicPq) {
-    run_family({"anisotropic_pq", 0.52, true});
-}
-TEST(QuantizerFamilies, Prq) {
-    run_family({"prq", 0.45, true});
-}
-TEST(QuantizerFamilies, LocalPq) {
-    // m4 = dim/4 = 192 (default) — exercises the >128 rerank code path
-    // that previously overran its buffer.
-    run_family({"local_pq", 0.33, false});
 }
 TEST(QuantizerFamilies, ScalarLloydmax) {
     run_family({"scalar_lloydmax", 0.85, false});

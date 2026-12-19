@@ -117,7 +117,7 @@ inline uint32_t u32_min16(const uint32_t* v) {
 #endif
 }
 
-/// The f32 Lloyd (K=2) split loop shared by local_pq / scalar_lm /
+/// The f32 Lloyd (K=2) split loop shared by scalar_lm /
 /// local_scalar (moved verbatim from split_leaf_). Produces the two groups
 /// and the two FP16 centroids.
 inline void lloyd_split_f32(const float* vecs, uint32_t count, uint16_t dim,

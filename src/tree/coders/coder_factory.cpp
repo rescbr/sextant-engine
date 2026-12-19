@@ -1,11 +1,8 @@
 #include "coder_factory.hpp"
 
 #include "global_pq_coder.hpp"
-#include "local_pq_coder.hpp"
 #include "local_scalar_coder.hpp"
 #include "scalar_lm_coder.hpp"
-#include "spdlog/spdlog.h"
-
 #include <cstdlib>
 #include <stdexcept>
 
@@ -29,46 +26,7 @@ std::unique_ptr<LeafCoder> make_leaf_coder(const std::string& quantizer_type,
         params.scan_i8_mode =
             static_cast<uint8_t>(scan_detail::scan_i8_override());
     if (quantizer_type == "pq") {
-        return std::make_unique<GlobalPqCoder>(GlobalPqCoder::Kind::Plain,
-                                               params);
-    }
-    if (quantizer_type == "anisotropic_pq" ||
-        quantizer_type == "anisotropic-pq") {
-        // Anisotropic training objective only; the codebook deserializes
-        // through the PqQuantizer base — at open time construct the plain
-        // base so search is identical.
-        if (for_open)
-            return std::make_unique<GlobalPqCoder>(GlobalPqCoder::Kind::Plain,
-                                                   params);
-        return std::make_unique<GlobalPqCoder>(
-            GlobalPqCoder::Kind::Anisotropic, params);
-    }
-    if (quantizer_type == "prq") {
-        // Clamp nsplits to a divisor of both m and dim (build-time resolve).
-        if (!for_open && params.m4 > 0 && params.dim > 0) {
-            uint32_t nsplits = (params.prq_nsplits > 0)
-                ? params.prq_nsplits
-                : static_cast<uint32_t>(params.dim) / 8;
-            if (params.m4 % nsplits != 0 || params.dim % nsplits != 0) {
-                uint32_t best = 1;
-                for (uint32_t ns = nsplits; ns >= 1; --ns) {
-                    if (params.m4 % ns == 0 && params.dim % ns == 0) {
-                        best = ns;
-                        break;
-                    }
-                }
-                spdlog::warn(
-                    "[sextant] PRQ: nsplits {} incompatible with m={} dim={}, "
-                    "clamped to {}", nsplits, params.m4, params.dim, best);
-                nsplits = best;
-            }
-            params.prq_nsplits = nsplits;
-        }
-        return std::make_unique<GlobalPqCoder>(GlobalPqCoder::Kind::Prq,
-                                               params);
-    }
-    if (quantizer_type == "local_pq") {
-        return std::make_unique<LocalPqCoder>(params);
+        return std::make_unique<GlobalPqCoder>(params);
     }
     if (quantizer_type == "local_scalar") {
         if (params.pq_bits != 4) {

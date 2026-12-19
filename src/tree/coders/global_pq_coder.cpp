@@ -2,8 +2,6 @@
 
 #include "coder_util.hpp"
 #include "engine/partition.hpp"
-#include "quant/anisotropic_pq_quantizer.hpp"
-#include "quant/product_residual_quantizer.hpp"
 #include "simd_kernels.hpp"
 #include "util/fp16.hpp"
 
@@ -28,35 +26,15 @@ struct GlobalPqCoder::Setup : public ScanSetup {
     float query_sq = 0.f;
 };
 
-GlobalPqCoder::GlobalPqCoder(Kind kind, const CoderParams& params)
-    : kind_(kind), params_(params) {
-    const uint16_t dim = params.dim;
-    const uint16_t m4 = params.m4;
-    const uint8_t bits = params.pq_bits;
-    if (kind == Kind::Prq) {
-        quantizer_ = std::make_unique<ProductResidualQuantizer>(
-            params.metric, dim, m4, bits, params.prq_nsplits,
-            params.prq_beam_size, 42, params.prq_encode_mode,
-            params.prq_icm_iters, params.prq_ils_iters,
-            params.prq_ils_perturb, params.prq_lsq_train_iters);
-    } else if (kind == Kind::Anisotropic) {
-        quantizer_ = std::make_unique<AnisotropicPqQuantizer>(
-            params.metric, dim, m4, bits);
-    } else {
-        quantizer_ = std::make_unique<PqQuantizer>(
-            params.metric, dim, m4, bits, 42);
-    }
+GlobalPqCoder::GlobalPqCoder(const CoderParams& params)
+    : params_(params) {
+    quantizer_ = std::make_unique<PqQuantizer>(
+        params.metric, params.dim, params.m4, params.pq_bits, 42);
 }
 
 GlobalPqCoder::~GlobalPqCoder() = default;
 
-std::string GlobalPqCoder::family_name() const {
-    switch (kind_) {
-        case Kind::Prq: return "prq";
-        case Kind::Anisotropic: return "anisotropic_pq";
-        default: return "pq";
-    }
-}
+std::string GlobalPqCoder::family_name() const { return "pq"; }
 
 MetricKind GlobalPqCoder::metric() const { return quantizer_->metric(); }
 const PqQuantizer* GlobalPqCoder::pq_quantizer() const {
@@ -255,13 +233,6 @@ void GlobalPqCoder::scan_leaf(const ScanSetup& setup, const uint8_t* leaf,
 float GlobalPqCoder::rerank(const float* query, const ScanSetup& setup,
                             const uint8_t* leaf, uint32_t local_idx,
                             float* scratch_decoded) {
-    // PRQ codes are multi-split residual indices: the plain-PQ LUT sums
-    // (partial dots over the first-level codebook) do not reconstruct the
-    // distance, and reranking with them scrambles the order (measured
-    // 0.50 raw -> 0.014 reranked on mini10k). Route PRQ through the
-    // exact extract+decode path, which uses PRQ's own decode_code.
-    if (kind_ == Kind::Prq)
-        return rerank(query, leaf, local_idx, scratch_decoded);
     (void)query;
     (void)scratch_decoded;
     const auto& s = static_cast<const Setup&>(setup);

@@ -585,13 +585,6 @@ void resolve_build_params(TreeBuildContext& ctx) {
     cp.m4 = ctx.m4;
     cp.pq_bits = ctx.scan_bits;
     cp.metric = params.metric;
-    cp.prq_nsplits = params.prq_nsplits;
-    cp.prq_beam_size = params.prq_beam_size;
-    cp.prq_encode_mode = params.prq_encode_mode;
-    cp.prq_icm_iters = params.prq_icm_iters;
-    cp.prq_ils_iters = params.prq_ils_iters;
-    cp.prq_ils_perturb = params.prq_ils_perturb;
-    cp.prq_lsq_train_iters = params.prq_lsq_train_iters;
     ctx.coder = make_leaf_coder(params.quantizer_type, cp,
                                 /*for_open=*/false);
     ctx.m4 = cp.m4;  // factory may normalize (scalar families)
@@ -1685,8 +1678,7 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
         std::vector<uint32_t> payload_lens;
         std::vector<uint32_t> payload_offs;  // start offset into payload_store
         std::vector<uint8_t> payload_store;
-        // For local_pq: raw FP16 vectors (for per-leaf codebook training at flush).
-        // Empty when not local_pq.
+        // Raw FP16 vectors: source for per-leaf state fits at flush (local_scalar).
         std::vector<float16_t> fp16_vecs;
     };
     std::vector<LeafBuffer> buffers(n_parts);
@@ -2228,11 +2220,11 @@ void run_emission_pass(TreeBuildContext& ctx, PageFile& file, PageAllocator& all
             : std::max(1u, std::thread::hardware_concurrency());
 
         // Per-thread sharded cluster buffer. Accumulates the encoded code (or
-        // raw FP16 for local_pq), row id, the raw FP16 vector (source for the
+        // raw FP16), row id, the raw FP16 vector (source for the
         // incremental centroid during the serial merge), payload info, and the
         // chunk-local row index needed to replay the filter-column append.
         struct ThreadLeafBuffer {
-            std::vector<uint8_t> codes;        // non-local_pq
+            std::vector<uint8_t> codes;
             std::vector<float16_t> ip_biases;  // scalar + InnerProduct
             std::vector<float16_t> fp16_vecs;  // always (centroid source)
             std::vector<RowId> row_ids;
@@ -3126,8 +3118,8 @@ BuildResult write_tree_structure(TreeBuildContext& ctx, PageFile& file,
         file.write_pages(root_page, root_npg, buf.data());
     }
 
-    // Serialize the global codebook. local_pq has no global codebook (each
-    // leaf carries its own); skip the extent entirely. scalar_lloydmax stores
+    // Serialize the global codebook. Local families have no global blob (each
+    // leaf carries its own state); skip the extent entirely. scalar_lloydmax stores
     // its levels table here (same size-prefixed format).
     PageId cb_page = kInvalidPage;
     uint32_t cb_npg = 0;
@@ -3154,7 +3146,6 @@ BuildResult write_tree_structure(TreeBuildContext& ctx, PageFile& file,
     manifest.uuid = generate_tree_uuid();
     manifest.dim = dim; manifest.m4 = m4; manifest.scan_pq_bits = scan_bits;
     manifest.quantizer_type = params.quantizer_type;
-    manifest.prq_nsplits = ctx.coder->prq_nsplits();
     manifest.metric = static_cast<uint8_t>(params.metric);
     manifest.scalar_row_bias = ctx.coder->leaf_has_ip_bias();
     manifest.depth = depth; manifest.k_root = k_root; manifest.k_l1 = k_l1;

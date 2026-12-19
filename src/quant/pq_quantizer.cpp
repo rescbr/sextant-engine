@@ -1183,8 +1183,8 @@ void PqQuantizer::build_fastscan_lut4(const float* query,
     // is always safe.
     simd::quantize_lut_u4_compander(lut_f32.data(), m_, K_, lut4, scale_out,
                                     seg_min.data(), a_num);
-    // Cross-leaf inversion (local_pq): d_hat = raw/A + sum(seg_min). The
-    // global-PQ caller never needs it (one LUT per query); optional.
+    // Affine inversion: d_hat = raw/A + sum(seg_min). The scan path never
+    // needs it (one LUT per query, argmin only); optional.
     if (offset_out) {
         float b = 0.0f;
         for (uint32_t s = 0; s < m_; s++) b += seg_min[s];

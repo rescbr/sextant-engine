@@ -79,7 +79,6 @@ std::string manifest_to_toml(const TreeManifest& m) {
     index->insert("m4", m.m4);
     index->insert("scan_pq_bits", static_cast<uint64_t>(m.scan_pq_bits));
     index->insert("quantizer_type", m.quantizer_type);
-    index->insert("prq_nsplits", m.prq_nsplits);
     index->insert("metric", static_cast<int64_t>(m.metric));
     index->insert("scalar_row_bias", m.scalar_row_bias);
     root->insert("index", index);
@@ -210,7 +209,6 @@ TreeManifest manifest_from_toml(const std::string& toml) {
                     "TreeManifest: missing required field quantizer_type");
     }
     m.quantizer_type = *qt;
-    m.prq_nsplits = static_cast<uint32_t>(require_int(*index, "prq_nsplits"));
     m.metric = static_cast<uint8_t>(require_int(*index, "metric"));
     auto rb = index->get_as<bool>("scalar_row_bias");
     if (!rb) {

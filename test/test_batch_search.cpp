@@ -25,6 +25,7 @@
 #include <random>
 #include <map>
 #include <set>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -61,8 +62,11 @@ struct BatchFixture {
     std::string tree_path;
     uint32_t dim = 32;
 
-    BatchFixture() {
-        dir = std::filesystem::temp_directory_path() / "batch_search_int";
+    /// `quantizer`: "pq" (global state, per_leaf_setup() == false) or
+    /// "local_scalar" (per-leaf state: bind_leaf() fills the setup).
+    explicit BatchFixture(const char* quantizer = "pq",
+                          const char* dir_name = "batch_search_int") {
+        dir = std::filesystem::temp_directory_path() / dir_name;
         std::filesystem::create_directories(dir);
         const std::string base =
             write_test_fbin((dir / "base.fbin").string(), 20000, dim, 30);
@@ -74,6 +78,7 @@ struct BatchFixture {
         cfg.pca_dims = 0;  // FP16 routing — simplest deterministic path
         cfg.num_threads = 4;
         cfg.closure_multiplier = 0.0f;
+        cfg.params.quantizer_type = quantizer;
         sextant::tree::IVFTreeIndex::build_streaming_pca(s, tree_path, cfg);
     }
     ~BatchFixture() { std::filesystem::remove_all(dir); }
@@ -99,36 +104,11 @@ const BatchFixture& fixture() {
     return f;
 }
 
-/// Same clustered fixture, but built with the local_pq family (per-leaf
-/// codebooks). Regression guard for the batch-rerank bug (audit F1): the
-/// pread sweep reads every leaf into ONE per-thread buffer, so
-/// LocalPqCoder's pointer-address-keyed rerank codebook cache decoded
-/// codes against the FIRST leaf's codebook — batch recall collapsed
-/// (0.4371 -> 0.0333 on cohere100k) whenever decoded rerank was on.
-const BatchFixture& lpq_fixture() {
-    struct LpqFixture : BatchFixture {
-        LpqFixture() {
-            dir = std::filesystem::temp_directory_path() /
-                "batch_search_lpq";
-            std::filesystem::create_directories(dir);
-            const std::string base =
-                write_test_fbin((dir / "base.fbin").string(), 20000, dim, 30);
-            tree_path = (dir / "tree").string();
-            sextant::FbinSource s(base);
-            sextant::tree::IVFTreeIndex::BuildConfig cfg;
-            cfg.k_root = 8;
-            cfg.leaf_capacity = 1000;
-            cfg.pca_dims = 0;
-            cfg.num_threads = 4;
-            cfg.closure_multiplier = 0.0f;
-            cfg.params.quantizer_type = "local_pq";
-            sextant::tree::IVFTreeIndex::build_streaming_pca(
-                s, tree_path, cfg);
-        }
-    };
-    static LpqFixture f;
+const BatchFixture& local_scalar_fixture() {
+    static BatchFixture f("local_scalar", "batch_search_ls");
     return f;
 }
+
 
 sextant::SearchConfig base_config() {
     sextant::SearchConfig sc;
@@ -315,6 +295,55 @@ TEST(BatchSearch, RerankOnParity) {
         expect_same_results(single, out[i], /*exact_order=*/true);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Decoded rerank in batch, per coder family (audit F1 regression class).
+// The sweep reads every leaf into ONE per-thread buffer and the parallel
+// path binds worker-PRIVATE setups, so when the rerank loop walks the
+// survivors it must bind each survivor's leaf into the caller's setup
+// before scoring it. First caught on a retired per-leaf-codebook family
+// (batch recall 0.4371 -> 0.0333); local_scalar is the family that still
+// carries per-leaf state (rulers -> fused rerank tables).
+// ---------------------------------------------------------------------------
+
+class BatchRerankParity : public ::testing::TestWithParam<
+    std::tuple<const char*, uint32_t>> {};
+
+TEST_P(BatchRerankParity, BatchMatchesSingleSearch) {
+    const auto& fx = std::get<0>(GetParam()) == std::string("pq")
+        ? fixture() : local_scalar_fixture();
+    auto idx = sextant::tree::IVFTreeIndex::open(fx.tree_path);
+    const uint32_t search_threads = std::get<1>(GetParam());
+    for (uint32_t nq : {1u, 8u, 64u}) {
+        auto sc = base_config();
+        sc.search_threads = search_threads;
+        sc.rerank = true;
+        sc.adaptive_w_gap = 0;
+        const auto queries = fx.make_queries(nq, 23);
+        std::vector<std::vector<sextant::Candidate>> out;
+        idx->search_batch(queries.data(), nq, 10, sc, out);
+        ASSERT_EQ(out.size(), nq);
+        for (uint32_t i = 0; i < nq; ++i) {
+            const auto single = idx->search(
+                queries.data() + static_cast<size_t>(i) * fx.dim, 10, sc);
+            ASSERT_FALSE(single.empty());
+            // Ties may reorder, so compare as (row_id -> dist) maps.
+            ASSERT_EQ(single.size(), out[i].size());
+            std::map<int64_t, float> ms, mb;
+            for (size_t j = 0; j < single.size(); ++j) {
+                ms[single[j].row_id] = single[j].dist;
+                mb[out[i][j].row_id] = out[i][j].dist;
+            }
+            EXPECT_EQ(ms, mb)
+                << std::get<0>(GetParam()) << " threads=" << search_threads
+                << " nq=" << nq << " query " << i;
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(QuantizerFamilies, BatchRerankParity,
+    ::testing::Combine(::testing::Values("pq", "local_scalar"),
+                       ::testing::Values(1u, 4u)));
 
 // ---------------------------------------------------------------------------
 // Hot-set (leaf cache) interaction + observability.
@@ -890,39 +919,4 @@ TEST(BatchSearch, MixedDepthsShareLeafReads) {
     ASSERT_GT(bs.leaves_unique, 0u);
     EXPECT_GT(s.bytes_touched, bs.bytes_unique);      // union dedups
     EXPECT_LT(bs.bytes_unique, s.bytes_touched / 2);  // substantially
-}
-
-// ---------------------------------------------------------------------------
-// local_pq: decoded-rerank equivalence in batch (audit F1 regression).
-// The existing equivalence tests ran with rerank off; the bug only fired
-// with decoded rerank on, where the coder's pointer-keyed codebook cache
-// went stale inside the one-buffer pread sweep.
-// ---------------------------------------------------------------------------
-
-TEST(BatchSearch, LocalPqBatchRerankMatchesSearch) {
-    const auto& fx = lpq_fixture();
-    auto idx = sextant::tree::IVFTreeIndex::open(fx.tree_path);
-    for (uint32_t nq : {1u, 8u, 64u}) {
-        auto sc = base_config();
-        sc.search_threads = 1;
-        sc.rerank = true;  // the path the F1 bug collapsed
-        const auto queries = fx.make_queries(nq, 23);
-        std::vector<std::vector<sextant::Candidate>> out;
-        idx->search_batch(queries.data(), nq, 10, sc, out);
-        ASSERT_EQ(out.size(), nq);
-        for (uint32_t i = 0; i < nq; ++i) {
-            const auto single = idx->search(
-                queries.data() + static_cast<size_t>(i) * fx.dim, 10, sc);
-            ASSERT_FALSE(single.empty());
-            // Row-id sets and their reranked distances must match; ties may
-            // reorder, so compare as (row_id -> dist) maps.
-            ASSERT_EQ(single.size(), out[i].size());
-            std::map<int64_t, float> ms, mb;
-            for (size_t j = 0; j < single.size(); ++j) {
-                ms[single[j].row_id] = single[j].dist;
-                mb[out[i][j].row_id] = out[i][j].dist;
-            }
-            EXPECT_EQ(ms, mb) << "nq=" << nq << " query " << i;
-        }
-    }
 }

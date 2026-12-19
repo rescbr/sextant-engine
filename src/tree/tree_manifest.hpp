@@ -39,7 +39,6 @@ struct TreeManifest {
     uint16_t m4 = 0;             // PQ subquantizers for scan codes
     uint8_t  scan_pq_bits = 4;   // bits per PQ code (4 or 8)
     std::string quantizer_type = "pq";
-    uint32_t prq_nsplits = 0;
     uint8_t  metric = 0;           // MetricKind as uint8_t (0=L2Sq, 1=InnerProduct)
     bool scalar_row_bias = false;  // scalar-family leaves carry a per-row fp16
                                    // bias block (L2 builds since the ||x|^2

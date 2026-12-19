@@ -219,7 +219,6 @@ std::unique_ptr<IVFTreeIndex> IVFTreeIndex::open(const std::string& path,
         cp.m4 = idx->manifest_.m4;
         cp.pq_bits = idx->manifest_.scan_pq_bits;
         cp.metric = static_cast<MetricKind>(idx->manifest_.metric);
-        cp.prq_nsplits = idx->manifest_.prq_nsplits;
         // scalar-family leaves carry the per-row fp16 bias block iff the
         // manifest says so (mandatory field since format v1).
         cp.has_ip_bias = idx->manifest_.scalar_row_bias;

@@ -83,7 +83,7 @@ inline uint32_t assign_nearest_centroid(
     const float* /*cent_sub_norms*/,
     bool /*is_ip*/) {
 
-    // Fallback: no cross-distance table (untrained or PRQ with empty table).
+    // Fallback: no cross-distance table (untrained, empty table).
     if (cross_dist_table == nullptr) {
         float best_d = std::numeric_limits<float>::max();
         uint32_t best_k = 0;
