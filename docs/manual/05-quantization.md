@@ -51,3 +51,6 @@ eigendecomposition. Plane rank 128 default. The exact basis captures
 - Other quantizer families (`pq`, `local_pq`, `scalar_lloydmax`,
   `scalar_uniform`, `prq`, `anisotropic_pq`) remain available via
   `--quantizer` / `sextant_build_opts.quantizer` for experiments.
+- `prq` is not idempotent under re-encode (`encode(decode(c)) != c`), so a
+  codes-only rebuild cannot reproduce its codes; do not use it where vectors
+  exist only as codes.

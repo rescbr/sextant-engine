@@ -26,6 +26,7 @@ test_sources = [
     'test_batch_search.cpp',
     'test_cluster_stage.cpp',
     'test_refit_guard.cpp',
+    'test_reencode_idempotency.cpp',
     'test_dots4_kernel.cpp',
 
 ]

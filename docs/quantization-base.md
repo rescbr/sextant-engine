@@ -34,15 +34,21 @@ Each rule is followed by what justifies it.
 | P1 | **Codes are the source of truth.** A row's reconstruction is `decode(code)`; nothing else may claim to be the vector. Every derived structure (routing, plane rows, rerank) is a function of codes plus carried metadata. | Stance A of the synthesis: with anchored grids the codes-only tree is search-equivalent to one built from originals (recall −0.25…−0.45 pp from re-clustering only, I/O identical) [M, gate 0c, 0d]. |
 | P2 | **Fitted state is owned and carried, never re-derived from reconstructions.** Grid, centroid, PCA basis, plane header are segment metadata with a lineage. | Refit on reconstructions does not converge: L2² 0.0053 → 0.0625, recall −3.3 pp over 9 generations [M, gate 0b]. Anchored: exact fixed point from generation 1 [M, 0b, 0c]. |
 | P3 | **Nothing is fitted on reconstructions.** Refits consume original-domain statistics only (ingest-time histograms / moments of originals). | Same as P2. Pure Lloyd-Max is self-consistent (fixed point after one step) but the shared-shape LS factorisation is not [M, 0b]; a PCA refit on reconstructions costs −0.3…−0.45 pp recall [M, 0d, arm A1/A2]. |
-| P4 | **Re-encode from a reconstruction happens exactly once per move**, against the carried grid of the destination. A row that does not move keeps its bytes. | Unchanged quantizer ⇒ `encode(decode(c)) == c`: 0 differing slots in 35.2 M checked [M, 0b] and 0 again in 35.2 M [M, 0c]. |
+| P4 | **Re-encode from a reconstruction happens exactly once per move**, against the carried grid of the destination. A row that does not move keeps its bytes. | Unchanged quantizer ⇒ `encode(decode(c)) == c` for the scalar, `pq`, `anisotropic_pq` and `local_*` families [M, 0b + `test_reencode_idempotency.cpp`]. **Not for `prq`**: its greedy multi-level encoder does not retrace a decoded sum, so unmoved `prq` rows must keep their bytes by copy, never by re-encode. Coverage limits: [B.1](#b1-evidence-table). |
 | P5 | **Arithmetic kernels over sequential bytes. No per-code table gathers.** Layout is a kernel contract: decide layout and kernel together. | 6–8 GB/s per-thread scan is ALU-bound, not DDR-bound [M, lesson-alu-over-ram]; LUT kernel for non-affine levels is 5.0× slower at identical bytes/query [M, 0c]; SVE2 gather scan lost to scalar [M, companding §3, lut_distance]; pre-expanding codes at fill time bought +22–72 % on ARM [M]. |
 | P6 | **Prefer an affine or shared-shape level law over a per-dimension optimal one** unless the recall gain is shown at the engine's operating point. | −25 % MSE for Lloyd-Max buys +0.06 pp recall and costs 5.0× QPS [M, 0c]. |
 | P7 | **Cold NVMe first.** Codes on NAND, routing in DRAM, bytes-touched as the currency; benchmark under `BENCHMARK_RULES.md`. | NVMe ~7 GB/s < compute rate at 1 B rows [M, competitive-landscape via lesson note]; direct reads must be ≥ recordsize, 4 MiB runs reach 13 GB/s [M, io-access-layer]. |
 | P8 | **Measure decisions (flips, decoded-ranking ceiling), not MSE.** | 37 % recon-error spread ⇒ ≤ 0.07 pp recall spread [M, 0c]; MSE/rank-correlation predicts pruning flips at ρ 0.05 [L, 2609.09854]; TurboQuant vs RaBitQ unreproducible on MSE claims [L, 2604.19528]. |
 
-Consequence of P1–P4 for the storage design: the *initial* quantizer sets the
-accuracy of a lineage for its whole life (synthesis §5). Bytes and care spent
-on first-generation codes cannot be recovered later.
+Consequence of P1–P4 for the storage design: a lineage's accuracy cannot be
+raised later by re-encoding from codes, since nothing may be refit on
+reconstructions. This does **not** make the initial quantizer the limiting
+factor for accuracy: synthesis §5 claimed that, and §6 of the same document
+withdrew it after the exact-PCA measurement. Better first-generation codes
+(bits, dimensions, level laws) moved tree recall ≤ 0.07 pp, while the routing
+basis moved it +3.4 / +1.3 pp because the old basis was a randomized sketch
+[M]. What is locked in at generation 0 is the quantizer and routing state
+together; both are carried, and neither is recoverable from codes alone.
 
 ---
 
@@ -58,7 +64,10 @@ vs the **original** ground truth, cold, deterministic per tree.
 | 0 | 10 M, `scalar_shape`, `GEN{k+1}=build(decode(GEN{k}))`, quantizer **refit** on reconstructions, 3 gens | L2² 0.00527 → 0.00945 → 0.01025 → 0.01294 (2.45×); recall f=0.1: 0.9810 / 0.9773 / 0.9786 / 0.9778; own-input error halves 0.0039 → 0.0024 → 0.0012. Read as "bounded" then — **superseded**. | [M] |
 | 0b-B | 1 M subset (seed-0 random), same refit chain, 10 gens | **No convergence**: L2² 0.00528 → 0.06254 (11.8×), increments *growing* (0.0046 … 0.0111) while own-input error → 0.0008; cos 0.9974 → 0.9700; recall 0.8993 → 0.8666 (−3.3 pp). Nibble churn falls to 0.5–0.7 % by gen 5–9 while error grows. | [M] |
 | 0b-B | Where the drift lives | Per-row increments 100 % same-sign from gen 3; r = 0.996 between consecutive increments; projection on corpus-mean direction 0.6095 → 0.6584 (+8 %), perpendicular norm flat (0.784 → 0.788). Rows keeping their leaf drift almost as much as movers. | [M] |
-| 0b-A | Idempotency `encode(decode(c)) == c` under the unchanged stored quantizer | 0 differing slots in **35.2 M slots** (10 M gen0/gen1/gen3 + 20 1 M trees; `scalar_shape`, `scalar_lloydmax`, `local_scalar`, `local_pq`). | [M] |
+| 0b-A | Idempotency `encode(decode(c)) == c` under the unchanged stored quantizer | 0 differing slots. **35.2 M slots are `scalar_shape` only** (three 10 M trees: gen0/gen1/gen3, 11.72 M each). `scalar_lloydmax`, `local_scalar` and `local_pq` were checked on 1 M trees, ≈ 1.14 M slots each. Not run: `pq`, `anisotropic_pq`, `prq`. Closure replicas under `local_*` hold two different codes for 43–100 % of replicated rows. | [M] |
+| 0b-A | Same invariant in the unit suite | `test_reencode_idempotency.cpp` (2026-12-17): `decode → encode` for `scalar_shape`, `scalar_lloydmax`, `scalar_uniform`, `pq`, `anisotropic_pq`; `decode → fp16 staging → flush_leaf` anchored to the leaf's own state for `local_scalar` and `local_pq` (synthetic 24-d data, 300 rows). Before that, one test only (`scalar_shape` global coder, 200 vectors). | [M] |
+| 0b-A | `prq` is **not** code-idempotent | decode sums the level codebooks; encode re-derives the levels greedily from the vector and does not retrace a decoded sum. 39 of 300 rows differ on the 24-d synthetic fixture (pinned by `ReencodeIdempotency.PrqIsKnownNotCodeIdempotent`). Never measured at 10 M; `prq` rows must be carried by copy. | [M] |
+| 0b-A | Idempotency through the **real build path** (2026-12-17, all leaves) | `local_scalar` rebuilds encode from fp16-staged vectors (`decode → fp32→fp16 → flush_leaf`), not from the fp32 decode gate 0b checked. Re-run through the real entry point on 10 M rows, anchored to each leaf's own ruler: `L0`, `A5_ls`, `g0_ls` → 0 differing rows, ruler bytes identical (11.4–11.7 M rows each); `gen0` (shape) and `g0_lm` → 0 differing through `encode_with_leaf`. **Headroom:** over ≈ 9e9 dim-slots per tree every decoded value sits at bin centre (margin 0.5 step); max fp16 perturbation 0.044 step, worst perturbation/margin 0.088; max \|r\|/step 136 (a flip needs ≈ 1000). | [M] |
 | 0b-C | **Anchored** chain (`--anchor-quantizers`), global grid, 10 gens | Exact fixed point: gen 1 has 0.00 % churn with 44 % membership change; gen 2+ identical trees (0 % churn, 0 % leaf change); L2² 0.00528, recall 0.9019 every generation. | [M] |
 | 0b-D | Control: rebuild from originals ×3 | Codes byte-identical (md5 equal ×3). All drift in arm B is reconstruction feedback, not rebuild noise. | [M] |
 | 0b | Per-leaf families, anchored by nearest old leaf | `local_scalar` 0.00344 → 0.00454 → 0.00492 (halves the drift, does not stop); `local_pq` recall 0.8446 → 0.7916 anchored (0.7855 refit). Cause: 9–24 % of rows still move between rulers. | [M] |
@@ -119,6 +128,20 @@ do not carry a grid id yet (cohorts, `quant-adaptation` §3).
 
 - One corpus, one embedding model, one bit width. The "pull toward the common
   direction" is Cohere's geometry; generality is plausible, not tested [0b].
+- **The fp16 staging condition.** `local_scalar` encodes from fp16-staged vectors
+  (`LeafFlushInput::fp16_vecs`), so its stored code means `encode(fp16(x))` and
+  the rebuild invariant is `encode(fp16(decode(c))) == c`. It holds exactly on
+  Cohere with ≈ 11× headroom (B.1), but it is a property of the data: a leaf
+  dimension whose values sit more than ≈ 1000 steps from zero (`|lo + 15·step|
+  / step` above ≈ 1000, i.e. a mean hundreds of leaf-σ from zero) can flip.
+  Global scalar families encode from fp32 at emission and are not exposed.
+  Not yet checked on any other corpus, bit width or dimension.
+- `local_pq` idempotency has no argument behind it beyond "a centroid is its
+  own nearest neighbour, no flips observed at 1 M"; it passes the unit test
+  through the real `flush_leaf` path on synthetic data, but no 10 M `local_pq`
+  tree exists [0b]. `pq` and `anisotropic_pq` pass the unit test only.
+- `prq` violates P4 by construction (B.1). It has never been through a
+  rebuild-from-codes; any such path must copy unmoved codes.
 - `scalar_lloydmax` refit gen 2 at 10 M; `local_scalar` anchored beyond one
   generation at 10 M; anchored-local **with membership carried** [0c].
 - A recall loss that *is* visible: at the 10 M operating point (0.98) refit
@@ -135,7 +158,7 @@ do not carry a grid id yet (cohorts, `quant-adaptation` §3).
 |---|---|---|
 | Shape | 768 independent 1-D quantizers, K = 16 levels, 4 bits/dim | `src/quant/scalar_lloydmax_quantizer.hpp` |
 | Codes | flat packed nibbles, 2 dims/byte, **384 B/vector**; no per-vector header | same |
-| Level laws | `scalar_uniform`: `lo_d + step_d·k` (global σ-ruler) · `scalar_lloydmax`: free per-dim LM table · **`scalar_shape` (default)**: `lo_d + step_d·f[k]`, one monotone 16-entry shape `f` shared by all dims, fitted as LM + alternating LS factorisation | same, `train_shape` |
+| Level laws | `scalar_uniform`: `lo_d + step_d·k` (global σ-ruler) · `scalar_lloydmax`: free per-dim LM table · **`scalar_shape`**: `lo_d + step_d·f[k]`, one monotone 16-entry shape `f` shared by all dims, fitted as LM + alternating LS factorisation | same, `train_shape` |
 | Fit input | 20 k-row reservoir sample, or the 10 M-row per-dim marginal histogram (LM on a piecewise-uniform density) | 0c Arm D |
 | Stored state | 768×16 f32 levels + bounds ≈ 48 KB (+ shape `f` 16 B) per index | companding §3 |
 | Kernel | `dot = c0 + Σ (q_d·step_d)·f[code_d]`: nibble unpack → 16-entry byte `f` (`pshufb` / `vqtbl1q`) → `dpbusd`/`vdotq` integer SDOT; 32 vectors per block, 4 queries share one unpack | `src/tree/coders/coder_util.hpp:628–809` |
@@ -169,6 +192,13 @@ CulturaX-nomic: no gain there, no harm either). Shipped as the built-in default 
 default builds take the basis from moments of the whole input (bit-identical
 to `--pca-from-moments` on the same input, verified on raw codes at 10 M),
 `--legacy-sketch-pca` keeps the old sketch as an A/B arm.
+
+**`prq` is excluded from the codes-only regime.** It violates P4 by
+construction: its decoder sums level codebooks while its encoder re-derives
+the levels greedily, so `encode(decode(c)) != c` (39 of 300 rows on the unit
+fixture, B.1). A codes-only rebuild of a `prq` tree cannot re-encode rows
+from their reconstructions without churn, so `prq` stays an experiment-only
+family for as long as that encoder is its only one.
 
 Measured at 10 M, cold, f = 0.05 / 0.1 / 0.2 [M, 0c]:
 

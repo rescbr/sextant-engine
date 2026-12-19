@@ -89,6 +89,11 @@ gen0 0.00527 → 0.00516 and gen3 0.01294 → 0.01279 (−2 %); reconstruction
    investigation when a threshold is crossed. Converts a silent failure
    into a signal. Not a source for re-encoding (that would be stance C by
    the back door) — a measurement instrument.
+   **Not built.** The tool landed on 2026-12-05 under this name (§6) is a
+   different instrument: `sextant drift-check` compares ingest marginals
+   against the build histogram and measures distribution shift, not
+   recon-vs-original error after a re-encode. No originals sample is kept
+   and no reconstruction-error trigger exists in the engine.
 
 ### Structural items (already in the design, reinforced)
 - Fixed-width columnar stripes per coder, no per-vector headers, no pointer
@@ -134,12 +139,29 @@ an exact fixed point from generation 1: L2² and recall constant, 0 % churn.
 | B fp16 lease | still not needed by the data if grids are anchored; it would only mask a refit bug. |
 | C sample + moments | only the canary part survives. |
 
-Guards, updated: (1) idempotency is test-enforced per coder family
-(encode∘decode is a fixed point under the stored quantizer: 0 differing
-slots in 35.2 M checked); the per-row norm is a weak correction (−2 %) and
-is kept only for `get()` semantics and RaBitQ-style families; (2) lineage +
-**fitted quantizer state per segment is immutable and owned** — never refit
-on reconstructions; (3) drift canary.
+Guards, updated (scope per gate 0b; one corpus, Cohere v3 768-d, 4-bit):
+(1) idempotency is *measured* per coder family (encode∘decode is a fixed
+point under the stored quantizer: 0 differing slots in 35.2 M slots, which
+are the three 10 M `scalar_shape` trees; `scalar_lloydmax`, `local_scalar`
+and `local_pq` were checked on 1 M trees, ≈ 1.14 M slots each). Re-run on
+2026-12-17 through the real `local_scalar` build path (fp16 staging →
+`flush_leaf`) on three 10 M trees: 0 differing rows, ≈ 11× headroom
+(`quantization-base.md` B.1). Test-enforced since the same date for the
+scalar, `pq`, `anisotropic_pq` and `local_*` families
+(`test_reencode_idempotency.cpp`); `prq` is not idempotent by construction
+and must be carried by copy.
+(2) lineage + **fitted quantizer state is immutable and owned** — never refit
+on reconstructions. Measured on global grids: the anchored 1 M chain has
+identical codes at gen 1 (with 44 % of rows re-clustered) and bit-identical
+trees from gen 2; one 10 M anchored generation reproduces gen 0's
+reconstructions exactly. Per-leaf families need *membership carried* as well
+as anchored rulers: anchored alone, `local_scalar` still drifts (L2² 0.00344
+→ 0.00492 over two generations) and `local_pq` decays (recall 0.845 → 0.792);
+with membership carried, a 10 M `local_scalar` rebuild is byte-identical
+(`per-leaf-rulers-cohere10m.md` Q3). Documented exception: a mutation split
+refits its halves. The per-row norm is a weak correction (−2 %) and is kept
+only for `get()` semantics and RaBitQ-style families; (3) drift canary (see
+§3.3: the landed tool is not the recon-vs-original canary).
 
 Recommendation: A with anchored grids. Final call is the user's.
 
@@ -181,7 +203,12 @@ Landed 2026-12-05 from §3: lineage headers (manifest `[lineage]` —
 built-from, parent tree, carried pieces, PCA basis origin, reconstruction
 generation, coder tag; `tree-lineage` CLI + fsck line) and the drift
 canary (`sextant drift-check` — `quant::drift_score` over the build
-`--hist-out` SQHG vs a recent sample, exit 2 on fire); "never refit on
+`--hist-out` SQHG vs a recent sample, exit 2 on fire). Lineage is a
+tree-level manifest section; segments do not exist yet. `drift-check` is
+**not** the recon-vs-original canary of §3.3: it detects ingest
+distribution shift, and a re-encode error trigger is still unbuilt, so
+drift is recorded (lineage) and distribution shift is flagged, but silent
+re-encode drift is not ruled out by these two tools. "never refit on
 reconstructions" is now engine-enforced (`BuildConfig::
 training_input_is_reconstructions`; global families throw at train
 unless anchored / fitted from a histogram of originals, local families
