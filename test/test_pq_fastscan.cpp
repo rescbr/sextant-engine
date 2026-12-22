@@ -10,7 +10,7 @@
 
 #include <gtest/gtest.h>
 #include "quant/pq_quantizer.hpp"
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 #include "sextant/error.hpp"
 #include "sextant/types.hpp"
 

@@ -14,7 +14,7 @@
 // effect from routing differences.
 
 #include "quant/pq_quantizer.hpp"
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 #include "sextant/types.hpp"
 
 #include <algorithm>

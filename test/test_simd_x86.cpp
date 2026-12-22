@@ -10,7 +10,7 @@
 
 #include <gtest/gtest.h>
 
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 #include "tree/coders/coder_util.hpp"
 
 #include <algorithm>

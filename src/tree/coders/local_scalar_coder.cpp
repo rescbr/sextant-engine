@@ -2,7 +2,7 @@
 
 #include "coder_util.hpp"
 #include "local_scalar_bind.hpp"
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 #include "util/fp16.hpp"
 
 #include <algorithm>

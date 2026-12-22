@@ -1,7 +1,7 @@
 #include "parquet_source.hpp"
 
 #include <sextant/error.hpp>
-#include "../src/simd_kernels.hpp"
+#include "../src/simd/simd_kernels.hpp"
 #include "../src/util/fp16.hpp"
 
 #include <spdlog/spdlog.h>

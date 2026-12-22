@@ -24,7 +24,7 @@
 #include <thread>
 #include <vector>
 
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 #include "util/fp16.hpp"
 
 // float16_t is a NEON type on ARM (pulled in via simd_kernels.hpp) but a

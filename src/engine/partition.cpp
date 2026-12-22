@@ -14,7 +14,7 @@
 #include "partition.hpp"
 #include "quant/pq_quantizer.hpp"
 #include "sextant/error.hpp"
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 
 #include <ctpl/ctpl_stl_tls.h>
 

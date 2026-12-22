@@ -13,7 +13,7 @@
 // Output: recall@10 + QPS at W ∈ {10, 30, 100, 300, 1000} rerank depths.
 
 #include "quant/pq_quantizer.hpp"
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 #include "sextant/types.hpp"
 
 #include <algorithm>

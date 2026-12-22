@@ -15,7 +15,7 @@
 //
 // Run: ./build/scripts/bench_kernel
 
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdint>

@@ -13,7 +13,7 @@
 #include "tree_source.hpp"
 #include "tree/ivf_tree_index.hpp"
 #include "sextant/ground_truth.hpp"
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 
 #include <algorithm>
 #include <atomic>

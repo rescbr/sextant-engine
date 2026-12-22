@@ -27,7 +27,7 @@
 //           centre by this factor (1.0 = exactly A's range, as today).
 #include "../src/quant/histogram_accumulator.hpp"
 #include "../src/quant/scalar_lloydmax_quantizer.hpp"
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 
 #include <algorithm>
 #include <atomic>

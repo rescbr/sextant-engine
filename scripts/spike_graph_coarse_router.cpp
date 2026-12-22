@@ -22,7 +22,7 @@
 // arxiv-nomic 1.34M, K ∈ {256, 1024, 4096}.
 
 #include "quant/pq_quantizer.hpp"
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 #include "sextant/types.hpp"
 #include "util/fp16.hpp"
 

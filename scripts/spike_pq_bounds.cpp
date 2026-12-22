@@ -28,7 +28,7 @@
 //   m: number of PQ subspaces (default: 96 for d=768, 32 for d=128)
 
 #include "quant/pq_quantizer.hpp"
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 #include "sextant/types.hpp"
 
 #include <algorithm>

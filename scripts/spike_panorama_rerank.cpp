@@ -21,7 +21,7 @@
 // Build: ninja -C build spike_panorama_rerank
 // Usage: ./build/scripts/spike_panorama_rerank <base.fbin> [query.fbin] [ip|l2]
 
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 #include "sextant/types.hpp"
 
 #include <algorithm>

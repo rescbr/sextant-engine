@@ -17,7 +17,7 @@
 ///   3. `pq4_scan_many` masks invalid tail lanes to 0xFFFFFFFF.
 
 #include <gtest/gtest.h>
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 #include "sextant/types.hpp"
 
 #include <algorithm>

@@ -21,7 +21,7 @@
 // Build: ninja -C build bench_fastscan
 
 #include "quant/pq_quantizer.hpp"
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 #include "sextant/types.hpp"
 
 #include <arm_neon.h>

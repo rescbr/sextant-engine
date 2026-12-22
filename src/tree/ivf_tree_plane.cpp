@@ -4,7 +4,7 @@
 #include "engine/probe.hpp"
 #include "engine/partition.hpp"
 #include "util/fp16.hpp"
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 #include "tree/filter_column_write.hpp"  // filter column write path
 
 #include "tree/filter_scan.hpp"         // filter predicate evaluation

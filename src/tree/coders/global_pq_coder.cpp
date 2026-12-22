@@ -2,7 +2,7 @@
 
 #include "coder_util.hpp"
 #include "engine/partition.hpp"
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 #include "util/fp16.hpp"
 
 #include <cstring>

@@ -5,7 +5,7 @@
 #include "tree/filter_scan.hpp"          // LeafFilterLayout
 #include "tree/tree_manifest.hpp"        // manifest_to_toml (n_vectors rewrite)
 #include "util/fp16.hpp"
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 #include "sextant/error.hpp"
 #include "sextant/logging.hpp"
 

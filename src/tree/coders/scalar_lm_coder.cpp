@@ -2,7 +2,7 @@
 
 #include "coder_util.hpp"
 #include "quant/scalar_lloydmax_quantizer.hpp"
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 
 #include <algorithm>
 #include <cmath>

@@ -25,7 +25,7 @@
 //        --full: full decoded ranking over ALL rows (not the containment
 //        bound) for one config; bytes/row = k*bits/8.
 #include "../src/quant/scalar_lloydmax_quantizer.hpp"
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 
 #include <algorithm>
 #include <atomic>

@@ -37,7 +37,7 @@
 #include "quant/pq_quantizer.hpp"
 #include "quant/moment_accumulator.hpp"
 #include "quant/histogram_accumulator.hpp"
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 
 #include <cmdline/cmdline.h>
 #include <fcntl.h>

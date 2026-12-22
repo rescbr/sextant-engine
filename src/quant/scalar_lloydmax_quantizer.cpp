@@ -1,5 +1,5 @@
 #include "scalar_lloydmax_quantizer.hpp"
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
 #include "sextant/error.hpp"
 
 #include <algorithm>
