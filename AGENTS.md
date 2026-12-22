@@ -52,6 +52,20 @@ existing tree (including the DuckDB extension's committed fixture
   era)" — they explain live code, read them for rationale, don't cite
   their numbers as current.
 - No CI. Tests are the contract; run them.
+- **SIMD placement.** All SIMD intrinsics (`<immintrin.h>`, `<arm_neon.h>`,
+  `<arm_sve.h>`, vector types) live under `src/simd/`. Each kernel family has an
+  API header with no intrinsics, and one implementation file per architecture in
+  `src/simd/x86_64/`, `src/simd/aarch64/` (`.impl.hpp`, included by the API
+  header) plus a portable scalar twin in `src/simd/scalar/` that serves as
+  fallback and test oracle. Implementations are included, not separately
+  compiled: LTO is off, and the hot kernels are called per row. Non-SIMD code
+  calls the `sextant::simd::` API or the coder wrappers in `coder_util.hpp`;
+  it never contains intrinsics. The only exception is a TU that needs its own
+  `-march` (currently `sve2_kernels.cpp`). Every new or changed kernel is
+  microbenched against its scalar twin (odd and even block counts, varied
+  nibbles) before any end-to-end run.
+  Gate: `git grep -nE '#include\s*[<"](immintrin|x?mmintrin|emmintrin|nmmintrin|avx[0-9a-z]*intrin|arm_neon|arm_sve)\.h' -- src ':!src/simd'`
+  must return nothing.
 
 ## Gotchas
 
