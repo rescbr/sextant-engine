@@ -3,7 +3,9 @@
 // simsimd → NumKong adaptation.
 
 #include "pq_quantizer.hpp"
-#include "simd_kernels.hpp"
+#include "simd/simd_kernels.hpp"
+#include "simd/f64_project.hpp"
+#include "simd/lut_dot4.hpp"
 #include "sextant/error.hpp"
 
 // NOTE on NumKong vs simd_kernels.hpp:
@@ -27,18 +29,8 @@
 #include <future>
 #include <vector>
 
-// SVE2 detection disabled: arm_sve.h has compatibility issues on some
-// clang 18 / Linux distros. The SVE path only accelerates
-// lut_distance_batch4 (not needed for scalar_lloydmax). NEON is always
-// available on aarch64 and is sufficient for all current kernels.
-// Re-enable SVE when the header compatibility issue is resolved.
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-#include <arm_neon.h>
-#define SEXTANT_HAS_NEON 1
-#elif defined(__AVX2__)
-#include <immintrin.h>
-#define SEXTANT_HAS_AVX2 1
-#endif
+// Feature macros (SEXTANT_HAS_NEON / SEXTANT_HAS_AVX2) come from
+// simd/features.hpp via the simd_kernels.hpp include above.
 
 namespace sextant {
 
@@ -593,44 +585,8 @@ std::vector<float> compute_pca_rotation_public(const float* samples, uint64_t n,
             if (start >= end) break;
             futs.push_back(std::async(std::launch::async,
                 [&](uint64_t s, uint64_t e) {
-#if defined(__aarch64__)
-                    // 2-wide f64 FMLA over d. NOTE: this reorders the
-                    // accumulation (pairwise, then horizontal add), so the
-                    // projection is NOT bit-identical to the old scalar
-                    // form — but it is deterministic (fixed rounding order,
-                    // same every run); variance-explained matches at log
-                    // precision. Tail handled scalar.
-                    const uint32_t d2 = dim / 2 * 2;
-                    for (uint64_t i = s; i < e; ++i) {
-                        const float* xi = samples + i * dim;
-                        for (uint32_t j = 0; j < p; j++) {
-                            const double* wj = &omegaT[static_cast<size_t>(j) * dim];
-                            float64x2_t acc = vdupq_n_f64(0.0);
-                            for (uint32_t d = 0; d < d2; d += 2) {
-                                const float64x2_t x = vcvt_f64_f32(
-                                    vld1_f32(xi + d));
-                                const float64x2_t m = vld1q_f64(&mean[d]);
-                                acc = vfmaq_f64(acc, vsubq_f64(x, m),
-                                                vld1q_f64(wj + d));
-                            }
-                            double a = vaddvq_f64(acc);
-                            for (uint32_t d = d2; d < dim; d++)
-                                a += (static_cast<double>(xi[d]) - mean[d]) * wj[d];
-                            Y[i * p + j] = a;
-                        }
-                    }
-#else
-                    for (uint64_t i = s; i < e; ++i) {
-                        const float* xi = samples + i * dim;
-                        for (uint32_t j = 0; j < p; j++) {
-                            const double* wj = &omegaT[static_cast<size_t>(j) * dim];
-                            double acc = 0.0;
-                            for (uint32_t d = 0; d < dim; d++)
-                                acc += (static_cast<double>(xi[d]) - mean[d]) * wj[d];
-                            Y[i * p + j] = acc;
-                        }
-                    }
-#endif
+                    simd::project_rows_f64(samples, s, e, dim, p, mean.data(),
+                                            omegaT.data(), Y.data());
                 }, start, end));
         }
         for (auto& f : futs) f.get();
@@ -749,7 +705,6 @@ std::vector<float> compute_pca_rotation_from_moments(const double* sum_x,
             rotation[r * dim + c] = static_cast<float>(eigvecs[c * dim + order[r]]);
     return rotation;
 }
-
 
 // ---------------------------------------------------------------------------
 // Construction
@@ -1310,71 +1265,11 @@ void PqQuantizer::code_distance_batch4(const uint8_t* anchor,
     for (uint32_t s = 0; s < m_; s++)
         ac[s] = read_code(anchor, bits_, s);
 
-#if defined(SEXTANT_HAS_SVE)
-    // SVE2 gather-load path — only on SVE2 hardware (Neoverse V2 / GCP Axion).
-    // Apple M4 has NEON but NOT SVE, so this branch is never selected on M4.
-    // We process exactly 4 candidates; predicate activates the first 4 lanes.
-    const svbool_t pg4 = svwhilelt_b32_u32(0u, 4u);
-    svfloat32_t vacc = svdup_f32(0.0f);
-    for (uint32_t s = 0; s < m_; s++) {
-        const float* row = tbl + size_t(s) * KK + ac[s] * K_;
-        // Code byte per candidate at segment s → element index into `row`.
-        uint32_t idx[4] = {
-            read_code(code_b0, bits_, s),
-            read_code(code_b1, bits_, s),
-            read_code(code_b2, bits_, s),
-            read_code(code_b3, bits_, s)
-        };
-        svuint32_t sidx = svld1_u32(pg4, idx);
-        // Gather-load 4 floats from row[idx[0..3]] (indices are element offsets).
-        svfloat32_t vals = svld1_gather_u32index_f32(pg4, row, sidx);
-        // _z: zero inactive lanes before adding → safe with any vector length.
-        vacc = svadd_f32_z(pg4, vacc, vals);
-    }
-    svst1_f32(pg4, out, vacc);
-#elif defined(SEXTANT_HAS_NEON)
-    float32x4_t vacc = vdupq_n_f32(0.0f);
-    for (uint32_t s = 0; s < m_; s++) {
-        const float* row = tbl + size_t(s) * KK + ac[s] * K_;
-        float vals[4] = {
-            row[read_code(code_b0, bits_, s)],
-            row[read_code(code_b1, bits_, s)],
-            row[read_code(code_b2, bits_, s)],
-            row[read_code(code_b3, bits_, s)]
-        };
-        vacc = vaddq_f32(vacc, vld1q_f32(vals));
-    }
-    out[0] = vgetq_lane_f32(vacc, 0);
-    out[1] = vgetq_lane_f32(vacc, 1);
-    out[2] = vgetq_lane_f32(vacc, 2);
-    out[3] = vgetq_lane_f32(vacc, 3);
-#elif defined(SEXTANT_HAS_AVX2)
-    __m256 vacc = _mm256_setzero_ps();
-    for (uint32_t s = 0; s < m_; s++) {
-        const float* row = tbl + size_t(s) * KK + ac[s] * K_;
-        // Load 4 values into low lanes of a 256-bit vector.
-        __m128 v128 = _mm_set_ps(
-            row[read_code(code_b3, bits_, s)],
-            row[read_code(code_b2, bits_, s)],
-            row[read_code(code_b1, bits_, s)],
-            row[read_code(code_b0, bits_, s)]);
-        vacc = _mm256_add_ps(vacc, _mm256_castps128_ps256(v128));
-    }
-    // Extract 4 floats from the low 128 bits.
-    __m128 lo = _mm256_castps256_ps128(vacc);
-    _mm_storeu_ps(out, lo);
-#else
-    // Scalar reference implementation.
-    float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-    for (uint32_t s = 0; s < m_; s++) {
-        const float* row = tbl + size_t(s) * KK + ac[s] * K_;
-        d0 += row[read_code(code_b0, bits_, s)];
-        d1 += row[read_code(code_b1, bits_, s)];
-        d2 += row[read_code(code_b2, bits_, s)];
-        d3 += row[read_code(code_b3, bits_, s)];
-    }
-    out[0] = d0; out[1] = d1; out[2] = d2; out[3] = d3;
-#endif
+    const uint8_t* const codes[4] = {code_b0, code_b1, code_b2, code_b3};
+    simd::lut_dot4(m_, codes,
+                   [this](const uint8_t* c, uint32_t s) { return read_code(c, bits_, s); },
+                   [&](uint32_t s) { return tbl + size_t(s) * KK + ac[s] * K_; },
+                   out);
 }
 
 void PqQuantizer::lut_distance_batch4(const uint8_t* code_b0,
@@ -1383,65 +1278,11 @@ void PqQuantizer::lut_distance_batch4(const uint8_t* code_b0,
                                       const uint8_t* code_b3,
                                       const float* lut,
                                       float* out) const {
-#if defined(SEXTANT_HAS_SVE)
-    // SVE2 gather-load path — only on SVE2 hardware (Neoverse V2 / GCP Axion).
-    // Apple M4 has NEON but NOT SVE, so this branch is never selected on M4.
-    const svbool_t pg4 = svwhilelt_b32_u32(0u, 4u);
-    svfloat32_t vacc = svdup_f32(0.0f);
-    for (uint32_t s = 0; s < m_; s++) {
-        const float* row = lut + s * K_;
-        uint32_t idx[4] = {
-            read_code(code_b0, bits_, s),
-            read_code(code_b1, bits_, s),
-            read_code(code_b2, bits_, s),
-            read_code(code_b3, bits_, s)
-        };
-        svuint32_t sidx = svld1_u32(pg4, idx);
-        svfloat32_t vals = svld1_gather_u32index_f32(pg4, row, sidx);
-        vacc = svadd_f32_z(pg4, vacc, vals);
-    }
-    svst1_f32(pg4, out, vacc);
-#elif defined(SEXTANT_HAS_NEON)
-    float32x4_t vacc = vdupq_n_f32(0.0f);
-    for (uint32_t s = 0; s < m_; s++) {
-        const float* row = lut + s * K_;
-        float vals[4] = {
-            row[read_code(code_b0, bits_, s)],
-            row[read_code(code_b1, bits_, s)],
-            row[read_code(code_b2, bits_, s)],
-            row[read_code(code_b3, bits_, s)]
-        };
-        vacc = vaddq_f32(vacc, vld1q_f32(vals));
-    }
-    out[0] = vgetq_lane_f32(vacc, 0);
-    out[1] = vgetq_lane_f32(vacc, 1);
-    out[2] = vgetq_lane_f32(vacc, 2);
-    out[3] = vgetq_lane_f32(vacc, 3);
-#elif defined(SEXTANT_HAS_AVX2)
-    __m256 vacc = _mm256_setzero_ps();
-    for (uint32_t s = 0; s < m_; s++) {
-        const float* row = lut + s * K_;
-        __m128 v128 = _mm_set_ps(
-            row[read_code(code_b3, bits_, s)],
-            row[read_code(code_b2, bits_, s)],
-            row[read_code(code_b1, bits_, s)],
-            row[read_code(code_b0, bits_, s)]);
-        vacc = _mm256_add_ps(vacc, _mm256_castps128_ps256(v128));
-    }
-    __m128 lo = _mm256_castps256_ps128(vacc);
-    _mm_storeu_ps(out, lo);
-#else
-    // Scalar reference implementation.
-    float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-    for (uint32_t s = 0; s < m_; s++) {
-        const float* row = lut + s * K_;
-        d0 += row[read_code(code_b0, bits_, s)];
-        d1 += row[read_code(code_b1, bits_, s)];
-        d2 += row[read_code(code_b2, bits_, s)];
-        d3 += row[read_code(code_b3, bits_, s)];
-    }
-    out[0] = d0; out[1] = d1; out[2] = d2; out[3] = d3;
-#endif
+    const uint8_t* const codes[4] = {code_b0, code_b1, code_b2, code_b3};
+    simd::lut_dot4(m_, codes,
+                   [this](const uint8_t* c, uint32_t s) { return read_code(c, bits_, s); },
+                   [&](uint32_t s) { return lut + s * K_; },
+                   out);
 }
 
 // ---------------------------------------------------------------------------
