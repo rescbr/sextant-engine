@@ -24,22 +24,13 @@
 #include "sextant/types.hpp"
 #include "tree/tree_nodes.hpp"
 #include "filter_hash.hpp"
+#include "simd/filter_batch4.hpp"
 
 #include <cstdint>
 #include <cstring>
 #include <cmath>
 #include <limits>
 #include <string_view>
-
-// arm_neon.h must be included OUTSIDE any namespace (GCC declares every NEON
-// intrinsic inside it — including it within `namespace sextant::tree` puts
-// vld1q_s32 etc. into the namespace and breaks intrinsic argument types).
-#if defined(__ARM_NEON) || defined(__aarch64__)
-#include <arm_neon.h>
-#define FILTER_HAS_NEON 1
-#else
-#define FILTER_HAS_NEON 0
-#endif
 
 namespace sextant::tree {
 
@@ -183,13 +174,6 @@ inline bool eval_all_predicates(const std::vector<ColumnView>& cols,
     return true;
 }
 
-#if defined(__ARM_NEON) || defined(__aarch64__)
-#include <arm_neon.h>
-#define FILTER_HAS_NEON 1
-#else
-#define FILTER_HAS_NEON 0
-#endif
-
 // ===========================================================================
 // SIMD batch predicate evaluation (4 candidates at once for numeric columns)
 // ===========================================================================
@@ -214,48 +198,20 @@ inline uint32_t eval_predicate_batch4(const ColumnView& col, uint32_t start_idx,
     const int32_t pv = static_cast<int32_t>(pred.value);
     const int32_t pv2 = static_cast<int32_t>(pred.value2);
 
-#if FILTER_HAS_NEON
-    const int32x4_t v = vld1q_s32(vals);
-    // NEON comparisons return uint32x4_t lane masks directly — no
-    // reinterpret needed (gcc rejects the s32 reinterpret clang accepted).
-    uint32x4_t cmp;
+    // Vectorized compare when the host kernel handles the op; otherwise the
+    // scalar fallback below (also taken for NotEq / In / NotIn).
+    uint32_t op_code = 9;
     switch (pred.op) {
-        case PredicateOp::Eq:
-            cmp = vceqq_s32(v, vdupq_n_s32(pv)); break;
-        case PredicateOp::Lt:
-            cmp = vcltq_s32(v, vdupq_n_s32(pv)); break;
-        case PredicateOp::Le:
-            cmp = vcleq_s32(v, vdupq_n_s32(pv)); break;
-        case PredicateOp::Gt:
-            cmp = vcgtq_s32(v, vdupq_n_s32(pv)); break;
-        case PredicateOp::Ge:
-            cmp = vcgeq_s32(v, vdupq_n_s32(pv)); break;
-        case PredicateOp::Between: {
-            const uint32x4_t ge_lo = vcgeq_s32(v, vdupq_n_s32(pv));
-            const uint32x4_t le_hi = vcleq_s32(v, vdupq_n_s32(pv2));
-            cmp = vandq_u32(ge_lo, le_hi);
-            break;
-        }
-        default:
-            // Fall through to scalar for NotEq, In, NotIn.
-            cmp = vdupq_n_u32(0); break;
+        case PredicateOp::Eq:      op_code = 0; break;
+        case PredicateOp::Lt:      op_code = 1; break;
+        case PredicateOp::Le:      op_code = 2; break;
+        case PredicateOp::Gt:      op_code = 3; break;
+        case PredicateOp::Ge:      op_code = 4; break;
+        case PredicateOp::Between: op_code = 5; break;
+        default: break;
     }
-    // Extract 4-bit mask: each lane is 0xFFFFFFFF (pass) or 0 (fail).
-    // Take the MSB of each lane → narrow to 4 bits.
-    uint32_t words[4];
-    vst1q_u32(words, cmp);
-    uint32_t mask = 0;
-    for (uint32_t j = 0; j < 4; ++j)
-        if (words[j]) mask |= (1u << j);
-    // If op was NotEq/In/NotIn, cmp is all-zero → scalar fallback.
-    if (pred.op == PredicateOp::NotEq || pred.op == PredicateOp::In ||
-        pred.op == PredicateOp::NotIn) {
-        mask = 0;
-        for (uint32_t j = 0; j < 4; ++j)
-            if (eval_predicate(col, start_idx + j, pred)) mask |= (1u << j);
-    }
-    return mask;
-#endif
+    uint32_t vmask = 0;
+    if (simd::cmp_mask_batch4_i32(vals, op_code, pv, pv2, vmask)) return vmask;
     // Scalar fallback.
     uint32_t smask = 0;
     for (uint32_t j = 0; j < 4; ++j) {

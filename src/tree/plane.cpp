@@ -2,11 +2,7 @@
 
 #include "sextant/types.hpp"
 #include "util/fp16.hpp"
-#include "simd_kernels.hpp"
-
-#if defined(__AVX512F__) && defined(__AVX512BW__)
-#include <immintrin.h>
-#endif
+#include "simd/simd_kernels.hpp"
 
 #include <algorithm>
 #include <cmath>
